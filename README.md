@@ -9,6 +9,12 @@ A1 mini, works with any Bambu printer profile. It drives the Bambu Studio you al
 shares projects and presets with the desktop app, so you can script a job, look at it in the app, tweak it,
 and print it.
 
+**Made for AI coding agents too.** Any AI tool that can use a terminal — [Claude Code](https://claude.com/claude-code),
+[OpenAI Codex](https://openai.com/codex/), Cursor, Gemini CLI and others — gets direct access to Bambu Studio through
+this CLI. Just ask in plain words — *"slice this bracket in PETG, stronger walls, two copies, and show it to me in
+Bambu Studio"* — and the agent runs the commands, opens the result in the app for you to check, and can send it to
+the printer when you say so. See [Using with AI agents](#using-with-ai-agents).
+
 ```bash
 bambu slice model.stl --filament "PETG HF" --process "0.16mm Optimal" --copies 2
 bambu project a.stl b.stl --filament "PLA Basic" --filament "PLA Basic" \
@@ -28,7 +34,29 @@ bambu status --watch
 - **Works with the desktop app**: open results in Bambu Studio, use and create presets that appear in its
   dropdowns, and slice projects you edited there.
 - **Printer control over LAN**: status, print, pause/resume/stop, light, speed, temperatures, files, camera.
-- Machine-readable `--json` output for scripts and AI agents.
+- **AI-agent friendly**: `--json` output, clear error messages, JSON layout files, and confirmation before
+  anything touches the printer.
+
+## Using with AI agents
+bambu-cli turns Bambu Studio into something an AI assistant can operate from the terminal. Install it, open your
+AI tool in a folder with your models, and talk to it:
+
+| You say | The agent runs (roughly) |
+|---|---|
+| "Will this fit on my A1 mini?" | `bambu model-info part.stl` |
+| "Slice it in PETG with 4 walls and 25% gyroid infill" | `bambu slice part.stl --filament "PETG HF" --set wall_loops=4 --set sparse_infill_density=25% --set sparse_infill_pattern=gyroid` |
+| "Make the logo white and the base black" | `bambu project base.stl logo.stl --filament "PLA Basic" --filament "PLA Basic" --color "#000000" --color "#FFFFFF" --obj 2:filament=2 --open` |
+| "Show me in Bambu Studio" | `bambu open part.3mf` (you see and can edit it in the app) |
+| "How long will it take and how much filament?" | `bambu --json info part.gcode.3mf` |
+| "Save these settings as my 'Strong PETG' preset" | `bambu preset save process "Strong PETG" --based-on "0.20mm Standard @BBL A1M" --set wall_loops=4` |
+| "Print it" | `bambu print part.gcode.3mf` — asks you to confirm first |
+
+The loop that works best: **the agent prepares → you look in Bambu Studio and adjust → you save → the agent
+slices and prints**. Painting supports or seams, cutting and text stay in the app; the agent picks up your saved
+project with those edits intact.
+
+**For agents:** read [AGENTS.md](AGENTS.md) — it lists the commands, the `--json` output, the layout-file format and
+the safety rules (never start a print or send G-code without the user's explicit OK).
 
 ## Requirements
 - macOS with [Bambu Studio](https://bambulab.com/en/download/studio) installed in `/Applications`
