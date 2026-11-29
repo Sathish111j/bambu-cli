@@ -1,0 +1,16 @@
+# Python / tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Output produced by running bambu (keep examples/ inputs only)
+*.gcode.3mf
+*.png
+examples/*.3mf
+scratch/

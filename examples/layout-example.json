@@ -1,0 +1,12 @@
+{
+  "filaments": [
+    {"preset": "PLA Basic", "color": "#FFFFFF"},
+    {"preset": "PLA Basic", "color": "#F72323"}
+  ],
+  "objects": [
+    {"model": "cube.stl", "x": 50, "y": 90, "filament": 1},
+    {"model": "cube.stl", "x": 130, "y": 90, "filament": 2, "mirror": "x",
+     "settings": {"sparse_infill_density": "100%", "wall_loops": 4}},
+    {"model": "cube.stl", "plate": 2, "copies": 2, "filament": 2}
+  ]
+}
