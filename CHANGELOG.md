@@ -4,7 +4,20 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2026-11-30
+
+Lessons from slicing a 3,907-piece LEGO Technic kit into 40 projects.
+
+### Added
+- Per-object filaments and print settings now work **with auto-orient and auto-arrange** (before, any `--obj`
+  switched to fixed placement). The tool arranges, writes the options into the project, and with several colours
+  arranges again so the prime tower gets room. Copies of a model share its options.
+- `bambu project-set` — change global and per-object settings of a saved project without re-arranging it.
+- `--json` output of `slice` reports `plates` and a `per_plate` breakdown; `project` reports `plates`.
+
+### Fixed
+- Prime-tower positions are set for every plate created by auto-arrange (extra plates used Bambu's default spot,
+  which runs off the A1 mini bed).
 
 ### Docs
 - "Using with AI agents" section in the README and an `AGENTS.md` guide for Claude Code, Codex and other

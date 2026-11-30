@@ -258,3 +258,82 @@ def test_model_info_export_and_skip(cube, tmp_path, isolated_user_presets):
     assert main(["slice", str(out / "p.3mf"), "-o", str(out), "--skip", "2", "--name", "sk"]) == 0
     info = zipfile.ZipFile(out / "sk.gcode.3mf").read("Metadata/slice_info.config").decode()
     assert info.count('skipped="true"') == 1
+
+
+# ---------------------------------------------------------------- 0.2.0: arrange + per-object, project-set
+
+
+def _objects(path):
+    import xml.etree.ElementTree as ET
+
+    root = ET.fromstring(zipfile.ZipFile(path).read("Metadata/model_settings.config"))
+
+    def meta(el, k):
+        return next((m.get("value") for m in el.findall("metadata") if m.get("key") == k), None)
+
+    return [
+        {"name": meta(o, "name"), "extruder": meta(o, "extruder"), "infill": meta(o, "sparse_infill_density")}
+        for o in root.findall("object")
+    ]
+
+
+def _box(path, sx, sy, sz):
+    v = [(0, 0, 0), (sx, 0, 0), (sx, sy, 0), (0, sy, 0), (0, 0, sz), (sx, 0, sz), (sx, sy, sz), (0, sy, sz)]
+    f = [(0, 2, 1), (0, 3, 2), (4, 5, 6), (4, 6, 7), (0, 1, 5), (0, 5, 4),
+         (1, 2, 6), (1, 6, 5), (2, 3, 7), (2, 7, 6), (3, 0, 4), (3, 4, 7)]  # fmt: skip
+    mesh.write_stl([(v[a], v[b], v[c]) for a, b, c in f], path)
+    return path
+
+
+@needs_studio
+def test_per_object_settings_keep_auto_arrange(tmp_path, isolated_user_presets):
+    small, big = _box(tmp_path / "small.stl", 8, 8, 8), _box(tmp_path / "big.stl", 60, 40, 10)
+    out = tmp_path / "o"
+    rc = main(["slice", str(small), str(big), "-o", str(out), "--no-app-defaults", "--copies", "2",
+               "--obj", "1:sparse_infill_density=100%", "--name", "a"])  # fmt: skip
+    assert rc == 0
+    objs = _objects(out / "a.gcode.3mf")
+    assert len(objs) == 4
+    assert {o["infill"] for o in objs if o["name"] == "small.stl"} == {"100%"}
+    assert {o["infill"] for o in objs if o["name"] == "big.stl"} == {None}
+
+
+@needs_studio
+def test_multicolour_with_auto_arrange(tmp_path, isolated_user_presets):
+    a, b = _box(tmp_path / "a.stl", 30, 30, 10), _box(tmp_path / "b.stl", 25, 25, 10)
+    out = tmp_path / "o"
+    rc = main(["project", str(a), str(b), "-o", str(out), "--no-app-defaults", "--name", "mc",
+               "--filament", "PLA Basic", "--filament", "PLA Basic", "--obj", "2:filament=2"])  # fmt: skip
+    assert rc == 0
+    by_name = {o["name"]: o["extruder"] for o in _objects(out / "mc.3mf")}
+    assert by_name == {"a.stl": "1", "b.stl": "2"}
+    assert main(["slice", str(out / "mc.3mf"), "-o", str(out), "--name", "mc-s"]) == 0
+    tower = json.loads(zipfile.ZipFile(out / "mc-s.gcode.3mf").read("Metadata/plate_1.json"))["bbox_objects"]
+    assert any(o["name"] == "wipe_tower" for o in tower)
+
+
+@needs_studio
+def test_project_set(tmp_path, isolated_user_presets):
+    a = _box(tmp_path / "a.stl", 20, 20, 10)
+    out = tmp_path / "o"
+    assert main(["project", str(a), str(a), "-o", str(out), "--no-app-defaults", "--name", "p"]) == 0
+    res = slicer.edit_project(out / "p.3mf", out / "q.3mf", settings={"enable_support": "1"},
+                              objects={2: {"sparse_infill_density": "60%"}})  # fmt: skip
+    assert res["settings_changed"] == ["enable_support"] and res["objects_changed"] == 1
+    assert [o["infill"] for o in _objects(out / "q.3mf")] == [None, "60%"]
+    cfg = json.loads(zipfile.ZipFile(out / "q.3mf").read("Metadata/project_settings.config"))
+    assert cfg["enable_support"] == "1"
+    assert [o["infill"] for o in _objects(out / "p.3mf")] == [None, None]  # original untouched
+    with pytest.raises(slicer.SliceError):
+        slicer.edit_project(out / "p.3mf", out / "r.3mf", settings={"no_such": "1"}, objects={})
+    with pytest.raises(slicer.SliceError):
+        slicer.edit_project(out / "p.3mf", out / "r.3mf", settings={}, objects={1: {"x": "50"}})
+
+
+@needs_studio
+def test_json_slice_reports_plates(tmp_path, isolated_user_presets, capsys):
+    big = _box(tmp_path / "big.stl", 150, 150, 5)
+    rc = main(["--json", "slice", str(big), str(big), "-o", str(tmp_path), "--no-app-defaults", "--name", "two"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["plates"] == 2 and len(data["per_plate"]) == 2

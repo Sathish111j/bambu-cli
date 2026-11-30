@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import html
 import json
 import os
@@ -11,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +49,7 @@ PROJECT_KEYS = {"wipe_tower_x", "wipe_tower_y", "wipe_tower_rotation_angle"}
 
 # Per-object option keys that are not print settings.
 OBJECT_KEYS = {"filament", "plate", "x", "y", "mirror"}
+PLACEMENT_KEYS = {"plate", "x", "y"}  # these need assemble mode; the rest work with auto-arrange
 
 
 @dataclass
@@ -82,9 +85,13 @@ class SliceJob:
         return self.filaments[0] if self.filaments else None
 
     def needs_assemble(self) -> bool:
-        """Per-object filament/plate/position/settings need Bambu's assemble-list mode."""
-        return any(
-            k in OBJECT_KEYS - {"mirror"} or k not in OBJECT_KEYS for opts in self.objects.values() for k in opts
+        """Plates and exact positions need Bambu's assemble-list mode (no auto-orient/arrange)."""
+        return any(k in PLACEMENT_KEYS for opts in self.objects.values() for k in opts)
+
+    def needs_object_pass(self) -> bool:
+        """Per-object filament/settings with auto-arrange: written into the arranged project."""
+        return not self.needs_assemble() and any(
+            k == "filament" or k not in OBJECT_KEYS for opts in self.objects.values() for k in opts
         )
 
     def needs_mesh_edit(self) -> bool:
@@ -106,15 +113,27 @@ class SliceResult:
             return {
                 "project": str(self.output),
                 "preview": str(self.preview) if self.preview else None,
+                "plates": _plate_count(self.output) if self.output.exists() else None,
                 "profiles": self.profiles,
             }
+        per_plate = [
+            {
+                "plate": p.get("id"),
+                "print_time": fmt_duration(p.get("main_predication", 0)),
+                "print_seconds": round(p.get("main_predication", 0)),
+                "filament_g": round(sum(f.get("total_used_g", 0) for f in p.get("filaments", [])), 2),
+            }
+            for p in self.raw.get("sliced_plates", [])
+        ]
         return {
             "file": str(self.output),
             "preview": str(self.preview) if self.preview else None,
             "print_time": fmt_duration(self.seconds),
             "print_seconds": round(self.seconds),
             "filament_g": round(self.filament_g, 2),
+            "plates": len(per_plate) or 1,
             "layers": self.layers,
+            "per_plate": per_plate if len(per_plate) > 1 else None,
             "profiles": self.profiles,
         }
 
@@ -256,8 +275,10 @@ def slice_models(job: SliceJob) -> SliceResult:
     assemble = job.needs_assemble()
     if (assemble or job.needs_mesh_edit()) and job.use_project_settings:
         raise SliceError("Per-object options, mirror and X/Y rotation need STL/OBJ models, not a .3mf project")
-    if job.merge and assemble:
+    if job.merge and job.objects:
         raise SliceError("--merge can't be combined with per-object options")
+    if job.needs_object_pass():
+        return _slice_with_object_pass(job, models, out_dir, name)
 
     workdir = (
         contextlib.nullcontext(tempfile.mkdtemp(prefix="bambu-debug-"))
@@ -356,6 +377,184 @@ def slice_models(job: SliceJob) -> SliceResult:
         profiles=chosen,
         raw=raw,
     )
+
+
+def _slice_with_object_pass(job: SliceJob, models: list[Path], out_dir: Path, name: str) -> SliceResult:
+    """Auto-orient/arrange first, then write per-object filaments/settings, then slice.
+
+    Bambu's engine arranges and slices in one run and only knows per-object settings from a
+    project, so: export the arranged project, edit its objects, and (if slicing) slice it.
+    """
+    project_job = dataclasses.replace(job, slice=False, objects={}, name=f"{name}.arranged")
+    project_job.resolved_presets = {}
+    with tempfile.TemporaryDirectory(prefix="bambu-objpass-") as tmp:
+        arranged = slice_models(dataclasses.replace(project_job, out_dir=Path(tmp)))
+        counts = [max(1, job.copies)] * len(models)
+        apply_object_options(arranged.output, job.objects, counts, n_filaments=len(job.filaments))
+        # With several filaments the first arrange didn't know which objects use which colour,
+        # so it left no room for the prime tower: arrange again now that it does.
+        rearrange = len(job.filaments) > 1 and job.arrange
+        if len(job.filaments) > 1:
+            _spread_prime_tower(arranged.output, job.overrides, spare=rearrange)
+        if not job.slice and not rearrange:
+            final = out_dir / f"{name}.3mf"
+            shutil.move(str(arranged.output), final)
+            preview = extract_preview(final, out_dir / f"{name}.png")
+            arranged.profiles["objects tuned"] = str(len(job.objects))
+            return dataclasses.replace(arranged, output=final, preview=preview)
+        result = slice_models(
+            SliceJob(
+                models=[arranged.output],
+                out_dir=out_dir,
+                name=name,
+                use_project_settings=True,
+                orient=False,
+                arrange=rearrange,
+                slice=job.slice,
+            )
+        )
+    result.profiles = {**arranged.profiles, "objects tuned": str(len(job.objects))}
+    return result
+
+
+def _object_elements(root: ET.Element) -> list[ET.Element]:
+    return root.findall("object")
+
+
+def _meta(el: ET.Element, key: str) -> ET.Element | None:
+    return next((m for m in el.findall("metadata") if m.get("key") == key), None)
+
+
+def _set_meta(el: ET.Element, key: str, value: str) -> None:
+    m = _meta(el, key)
+    if m is None:
+        el.insert(len(el.findall("metadata")), ET.Element("metadata", key=key, value=value))
+    else:
+        m.set("value", value)
+
+
+def _rewrite_zip(path: Path, replace: dict[str, bytes]) -> None:
+    with zipfile.ZipFile(path) as z:
+        items = [(info, replace.get(info.filename, z.read(info.filename))) for info in z.infolist()]
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        for info, data in items:
+            z.writestr(info, data)
+    tmp.replace(path)
+
+
+def apply_object_options(
+    project: Path, objects: dict[int, dict[str, str]], counts: list[int], *, n_filaments: int = 1
+) -> int:
+    """Write per-object filament and print settings into a saved project.
+
+    `objects` uses 1-based model numbers; `counts[i]` is how many objects model i+1 produced
+    (copies). Objects appear in the project in load order. Returns objects changed.
+    """
+    with zipfile.ZipFile(project) as z:
+        data = z.read("Metadata/model_settings.config")
+        known = set(json.loads(z.read("Metadata/project_settings.config")))
+    for num, opts in objects.items():
+        for key in opts:
+            if key not in OBJECT_KEYS and key not in known:
+                raise SliceError(f"Object {num}: {key!r} is not a print setting")
+    root = ET.fromstring(data)
+    objs = _object_elements(root)
+    if len(objs) != sum(counts):
+        raise SliceError(f"Project has {len(objs)} objects but {sum(counts)} were expected; can't match --obj")
+    owner = [num for num, c in enumerate(counts, start=1) for _ in range(c)]
+    changed = 0
+    for obj, num in zip(objs, owner, strict=True):
+        wanted = objects.get(num)
+        if not wanted:
+            continue
+        for key, value in wanted.items():
+            if key == "filament":
+                if not 1 <= int(value) <= n_filaments:
+                    raise SliceError(f"Object {num}: filament {value} isn't loaded (use --filament once per filament)")
+                _set_meta(obj, "extruder", value)
+                for part in obj.findall("part"):
+                    _set_meta(part, "extruder", value)
+            elif key not in OBJECT_KEYS:
+                _set_meta(obj, key, value)
+        changed += 1
+    xml = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")
+    _rewrite_zip(project, {"Metadata/model_settings.config": xml})
+    return changed
+
+
+def _plate_count(project: Path) -> int:
+    root = ET.fromstring(zipfile.ZipFile(project).read("Metadata/model_settings.config"))
+    return max(1, len(root.findall("plate")))
+
+
+def _spread_prime_tower(project: Path, overrides: dict[str, str], *, spare: bool = False) -> None:
+    """Prime-tower positions are per plate; auto-arrange may have added plates, so give every
+    plate the front-left spot (or the user's --set values). `spare` adds entries for plates a
+    later re-arrange may create."""
+    n = _plate_count(project)
+    n = max(2 * n, n + 5) if spare else n
+    x, y = overrides.get("wipe_tower_x", "15"), overrides.get("wipe_tower_y", "20")
+    set_project_settings(project, {"wipe_tower_x": [x] * n, "wipe_tower_y": [y] * n})
+
+
+def set_project_settings(project: Path, values: dict[str, object]) -> None:
+    cfg = json.loads(zipfile.ZipFile(project).read("Metadata/project_settings.config"))
+    cfg.update(values)
+    _rewrite_zip(project, {"Metadata/project_settings.config": json.dumps(cfg, indent=4).encode("utf-8")})
+
+
+def edit_project(
+    project: Path,
+    out: Path,
+    *,
+    settings: dict[str, str],
+    objects: dict[int, dict[str, str]],
+) -> dict:
+    """Change settings of a saved project without re-arranging it (the `project-set` command).
+
+    Global settings go into the project config (values keep Bambu's list/string shape);
+    per-object options (filament, any print setting) go onto objects, numbered 1, 2, 3 … in
+    the order they appear in the project.
+    """
+    if not project.exists():
+        raise SliceError(f"Project not found: {project}")
+    if project.name.lower().endswith(".gcode.3mf"):
+        raise SliceError("That's a sliced file; edit the .3mf project and slice it again")
+    try:
+        cfg = json.loads(zipfile.ZipFile(project).read("Metadata/project_settings.config"))
+    except (KeyError, zipfile.BadZipFile, ValueError) as e:
+        raise SliceError(f"{project.name} is not a Bambu Studio project") from e
+    if out.resolve() != project.resolve():
+        shutil.copyfile(project, out)
+    new: dict[str, object] = {}
+    for key, value in settings.items():
+        if key not in cfg and key not in PROJECT_KEYS:
+            raise SliceError(f"Unknown setting {key!r}. Use `bambu settings` to look up keys.")
+        cur = cfg.get(key)
+        new[key] = _coerce(cur, value) if cur is not None else value
+    if new:
+        set_project_settings(out, new)
+    changed = 0
+    if objects:
+        n_obj = len(_object_elements(ET.fromstring(zipfile.ZipFile(out).read("Metadata/model_settings.config"))))
+        bad = [n for n in objects if not 1 <= n <= n_obj]
+        if bad:
+            raise SliceError(f"Object(s) {bad} don't exist; the project has {n_obj} object(s)")
+        for opts in objects.values():
+            for key in opts:
+                if key in PLACEMENT_KEYS or key == "mirror":
+                    raise SliceError(f"{key!r} can't be changed in a saved project; move/mirror it in the app")
+                if key != "filament" and key not in cfg:
+                    raise SliceError(f"{key!r} is not a print setting")
+        n_fil = len(cfg.get("filament_settings_id", [])) or 1
+        changed = apply_object_options(out, objects, [1] * n_obj, n_filaments=n_fil)
+    return {
+        "project": str(out),
+        "settings_changed": sorted(new),
+        "objects_changed": changed,
+        "plates": _plate_count(out),
+    }
 
 
 def _prepare_mesh(job: SliceJob, model: Path, num: int, work: Path, *, bake: bool = False):

@@ -20,6 +20,12 @@ Bambu Lab printers for a user through the `bambu` command. Humans: see [README.m
 5. Report: `bambu --json info out.gcode.3mf`.
 6. Print only after explicit approval: `bambu print out.gcode.3mf`.
 
+## Large jobs (hundreds of parts)
+- Put parts in a layout file with `copies`; keep each project to a few hundred pieces (Bambu's arrange slows down).
+- One colour per project avoids AMS purge waste; give strength settings per object with `--obj` / layout `settings`.
+- Supports turned on before arranging make Bambu spread parts much further apart; arrange first, then
+  `bambu project-set P.3mf --set enable_support=1` if needed (watch for support collisions when slicing).
+
 ## Machine-readable output
 Put `--json` **before** the command: `bambu --json slice part.stl`, `bambu --json info f.gcode.3mf`,
 `bambu --json model-info part.stl`, `bambu --json app`, `bambu --json status`. Exit code is 0 on success,
@@ -28,9 +34,11 @@ non-zero with a one-line `error: …` on stderr otherwise.
 `bambu --json slice` returns:
 ```json
 {"file": "/abs/part.gcode.3mf", "preview": "/abs/part.png", "print_time": "14m 34s",
- "print_seconds": 874, "filament_g": 5.1, "layers": 100,
+ "print_seconds": 874, "filament_g": 5.1, "plates": 1, "layers": 100, "per_plate": null,
  "profiles": {"printer": "...", "process": "...", "plate": "Textured PEI Plate", "filament": "..."}}
 ```
+With several plates `layers` is null and `per_plate` lists `{plate, print_time, print_seconds, filament_g}`.
+`bambu --json project` returns `{"project", "preview", "plates", "profiles"}`.
 
 ## Settings priority
 explicit options (`--printer/--process/--filament/--set/--obj`) → settings saved in a `.3mf` project →
@@ -48,8 +56,11 @@ Use `--no-app-defaults` for reproducible results independent of the app.
 | Per-object | `--obj "N:key=value;key=value"` — keys `filament`, `plate`, `x`, `y` (centre, mm), `mirror`, or any print setting |
 | Whole job | `--layout job.json` (below) |
 | Merge / skip | `--merge`; `bambu slice project.3mf --skip 2,3` |
+| Change a saved project (no re-arrange) | `bambu project-set P.3mf --set k=v --obj "N:k=v"` (in place, or `-o out.3mf`) |
 | Open in app | `--open` |
 
+Per-object `filament` and print settings keep auto-orient/arrange (good for hundreds of parts); `x`, `y`, `plate`
+switch to fixed placement.
 Rules: objects are numbered in the order models are given (1-based). On a plate give x/y for every object or
 none. Per-object options, mirror and X/Y rotation need STL/OBJ inputs.
 

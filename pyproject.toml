@@ -1,6 +1,6 @@
 [project]
 name = "bambu-cli"
-version = "0.1.0"
+version = "0.2.0"
 description = "Command-line slicing (via Bambu Studio) and LAN control of Bambu Lab printers"
 readme = "README.md"
 requires-python = ">=3.10"

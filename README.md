@@ -107,6 +107,7 @@ Typical flow: CLI builds the project → you check and tweak it in Bambu Studio 
 | `bambu profiles machine\|process\|filament [words] [--printer "A1 mini"]` | Search the 2,300+ presets |
 | `bambu settings process [words]` | Show setting names + values (to use with `--set`) |
 | `bambu preset list / show / save / delete` | User presets shared with the app |
+| `bambu project-set PROJECT.3mf --set … --obj …` | Change global or per-object settings of a saved project **without re-arranging it** (e.g. turn supports on after arranging) |
 | `bambu app` | App's current selection, whether it's running, preset counts |
 
 Slice/project options: `--printer`, `--process`, `--filament`, `--plate-type textured|smooth|cool|engineering|supertack`,
@@ -119,7 +120,7 @@ Objects are numbered in the order you give the models (1, 2, 3 …).
 | Goal | Example |
 |---|---|
 | **Multi-colour** — one filament/colour per object (AMS lite: up to 4) | `bambu slice a.stl b.stl --filament "PLA Basic" --filament "PLA Basic" --color "#FFFFFF" --color "#FF0000" --obj 2:filament=2` |
-| **Per-object settings** | `--obj "2:sparse_infill_density=100%;wall_loops=5"` (any print setting) |
+| **Per-object settings** | `--obj "2:sparse_infill_density=100%;wall_loops=5"` (any print setting; copies of model 2 get it too) |
 | **Exact position** (object centre on the bed, mm; A1 mini bed is 180 × 180) | `--obj "1:x=40;y=40" --obj "2:x=130;y=130"` |
 | **Mirror / rotate** | `--mirror x` (all) or `--obj 2:mirror=x`; `--rotate-x 90`, `--rotate-y 45`, `--rotate 30` (Z) |
 | **Multiple plates** | `--obj 3:plate=2 --obj 4:plate=2` (plates with no x/y are auto-arranged) |
@@ -128,7 +129,14 @@ Objects are numbered in the order you give the models (1, 2, 3 …).
 | **Model info** (size, fits the A1 mini?, volume, triangles, watertight) | `bambu model-info part.stl` |
 | **Export STL** | `bambu export-stl project.3mf -o out` (merged) or `--separate` (one per object) |
 
-On one plate give x/y for **every** object or for **none**. Mirror, X/Y rotation and per-object options need STL/OBJ models.
+Per-object **filaments and settings keep auto-orient and auto-arrange** — use them on hundreds of parts and Bambu still
+packs them over as many plates as needed (the tool arranges, writes the per-object options into the project, and with
+several colours arranges once more so the prime tower gets room). Exact **x/y and plate** numbers switch to fixed
+placement instead: on one plate give x/y for **every** object or for **none**. Mirror, X/Y rotation and per-object
+options need STL/OBJ models.
+
+**Change a saved project** (keeps the layout): `bambu project-set car.3mf --set enable_support=1 --obj "3:filament=2;wall_loops=4"`
+— edits in place, or `-o new.3mf`. Objects are numbered in project order.
 With 2+ filaments the prime tower is placed automatically in a free corner (override with `--set wipe_tower_x=… --set wipe_tower_y=…`).
 
 **Layout file** — describe a whole job in JSON (`bambu slice --layout job.json` or `bambu project --layout job.json --open`):
