@@ -213,6 +213,17 @@ def cmd_export_stl(a):
     out([str(f) for f in files], a.json)
 
 
+def cmd_project_set(a):
+    src = Path(a.project)
+    dest = Path(a.output) if a.output else src
+    if not a.set and not a.obj:
+        raise SystemExit("error: give --set and/or --obj")
+    result = slicer.edit_project(src, dest, settings=parse_overrides(a.set), objects=parse_objects(a.obj))
+    out(result, a.json)
+    if a.open:
+        app.open_in_app(dest)
+
+
 def cmd_slice(a):
     job = build_job(a)
     if not a.json:
@@ -569,6 +580,19 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("model-info", help="size, volume, triangles, watertight check of models")
     p.add_argument("files", nargs="+")
     p.set_defaults(fn=cmd_model_info)
+
+    p = sub.add_parser(
+        "project-set",
+        help="change settings of a saved .3mf project without re-arranging it",
+        description="Change global settings (--set) and/or per-object settings and filaments (--obj, objects "
+        "numbered 1, 2, 3 … in project order) of a saved project. Edits the file in place unless -o is given.",
+    )
+    p.add_argument("project")
+    p.add_argument("--set", action="append", metavar="KEY=VALUE", help="global setting, e.g. enable_support=1")
+    p.add_argument("--obj", action="append", metavar="N:KEY=VALUE[;…]", help="per-object: filament=2 or any setting")
+    p.add_argument("-o", "--output", help="write to this file instead of editing in place")
+    p.add_argument("--open", action="store_true", help="open the result in Bambu Studio")
+    p.set_defaults(fn=cmd_project_set)
 
     p = sub.add_parser("export-stl", help="export models or a project's objects as STL")
     p.add_argument("files", nargs="+")
