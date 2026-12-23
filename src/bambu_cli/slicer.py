@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import html
 import json
 import os
 import re
@@ -17,35 +16,34 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import mesh, profiles
+from . import gcode, mesh, profiles
+from .archive import replace_entries
+from .project import (
+    PLATE_TYPES,
+    PROJECT_KEYS,
+    Project,
+    ProjectError,
+    coerce,
+    colour,
+    escape_values,
+    is_project,
+    number,
+    whole,
+)
 
 TIMEOUT = int(os.environ.get("BAMBU_CLI_TIMEOUT", "900"))  # seconds per engine run
 DEBUG = os.environ.get("BAMBU_CLI_DEBUG") == "1"
 
 DEFAULT_PRINTER = "Bambu Lab A1 mini 0.4 nozzle"
-DEFAULT_PROCESS = "0.20mm Standard"
-DEFAULT_FILAMENT = "Bambu PLA Basic"
 DEFAULT_PLATE = "textured"
 
-# Short names -> Bambu's internal `curr_bed_type` values. The A1 mini ships with Textured PEI.
-PLATE_TYPES = {
-    "textured": "Textured PEI Plate",
-    "smooth": "High Temp Plate",  # Smooth PEI / High Temp plate
-    "cool": "Cool Plate",
-    "engineering": "Engineering Plate",
-    "supertack": "Supertack Plate",
-}
 
-
-class SliceError(Exception):
+class SliceError(ProjectError):
     pass
 
 
 # Colours used when several filaments are loaded and none were given (green, red, blue, yellow).
 DEFAULT_COLOURS = ["#00AE42", "#F72323", "#0A2CA5", "#F4EE2A"]
-
-# Settings Bambu keeps per project (not in preset files) that --set may still change.
-PROJECT_KEYS = {"wipe_tower_x", "wipe_tower_y", "wipe_tower_rotation_angle"}
 
 # Per-object option keys that are not print settings.
 OBJECT_KEYS = {"filament", "plate", "x", "y", "mirror"}
@@ -57,11 +55,11 @@ class SliceJob:
     models: list[Path]
     out_dir: Path
     name: str | None = None
-    printer: str = DEFAULT_PRINTER
-    process: str | None = DEFAULT_PROCESS
-    filaments: list[str] = field(default_factory=lambda: [DEFAULT_FILAMENT])
+    printer: str | None = None  # None = the project's own, or the A1 mini
+    process: str | None = None  # None = the project's own, or the printer's default
+    filaments: list[str] = field(default_factory=list)  # empty = like process
     colours: list[str] = field(default_factory=list)
-    plate_type: str = DEFAULT_PLATE
+    plate_type: str | None = None
     use_project_settings: bool = False  # slice a .3mf with the settings saved inside it
     orient: bool = True
     arrange: bool = True
@@ -76,13 +74,12 @@ class SliceJob:
     objects: dict[int, dict[str, str]] = field(default_factory=dict)
     merge: bool = False  # merge all models into one object (multi-part)
     skip: list[int] = field(default_factory=list)  # object numbers to leave out (3mf input)
+    plate: int | None = None  # slice only this plate
+    allow_rotations: bool = False  # let arrange turn objects to fit more on a plate
     slice: bool = True  # False = only build a project .3mf to open/edit in Bambu Studio
     # presets as sent to the engine, kept to undo the exporter's lossy reformatting
     resolved_presets: dict[str, dict] = field(default_factory=dict, repr=False)
-
-    @property
-    def filament(self) -> str | None:  # backwards-compatible single-filament view
-        return self.filaments[0] if self.filaments else None
+    bed: tuple[float, float] = (180.0, 180.0)  # filled in from the printer preset
 
     def needs_assemble(self) -> bool:
         """Plates and exact positions need Bambu's assemble-list mode (no auto-orient/arrange)."""
@@ -95,7 +92,9 @@ class SliceJob:
         )
 
     def needs_mesh_edit(self) -> bool:
-        return bool(self.mirror or self.rotate_x or self.rotate_y or any("mirror" in o for o in self.objects.values()))
+        # The engine's own --scale works around the model's middle: it ends up floating or sunk into the bed.
+        whole_job = self.mirror or self.rotate_x or self.rotate_y or self.scale
+        return bool(whole_job or any("mirror" in o for o in self.objects.values()))
 
 
 @dataclass
@@ -107,6 +106,8 @@ class SliceResult:
     layers: int | None
     profiles: dict[str, str]
     raw: dict
+    total_seconds: float | None = None  # including heat-up, levelling and the other start steps
+    notes: list[str] = field(default_factory=list)
 
     def summary(self) -> dict:
         if not self.seconds and not self.filament_g:  # project export, not sliced
@@ -115,6 +116,7 @@ class SliceResult:
                 "preview": str(self.preview) if self.preview else None,
                 "plates": _plate_count(self.output) if self.output.exists() else None,
                 "profiles": self.profiles,
+                **({"notes": self.notes} if self.notes else {}),
             }
         per_plate = [
             {
@@ -130,11 +132,13 @@ class SliceResult:
             "preview": str(self.preview) if self.preview else None,
             "print_time": fmt_duration(self.seconds),
             "print_seconds": round(self.seconds),
+            "total_time": fmt_duration(self.total_seconds) if self.total_seconds else None,
             "filament_g": round(self.filament_g, 2),
             "plates": len(per_plate) or 1,
             "layers": self.layers,
             "per_plate": per_plate if len(per_plate) > 1 else None,
             "profiles": self.profiles,
+            **({"notes": self.notes} if self.notes else {}),
         }
 
 
@@ -145,140 +149,277 @@ def fmt_duration(seconds: float) -> str:
     return f"{h}h {m:02d}m" if h else f"{m}m {s:02d}s"
 
 
-def _coerce(existing, value: str):
-    """Match Bambu's config conventions: list-valued keys take one entry per extruder."""
-    if isinstance(existing, list):
-        return [v.strip() for v in value.split(",")] if "," in value else [value] * max(1, len(existing))
-    return value
+def _choose_presets(job: SliceJob) -> tuple[str, str, list[str]]:
+    """Exact printer, process and filament preset names that belong together."""
+    machine = profiles.pick("machine", job.printer or DEFAULT_PRINTER)
+    process = (
+        profiles.pick("process", job.process, printer=machine)
+        if job.process
+        else profiles.default_for("process", machine)
+    )
+    filaments = [profiles.pick("filament", f, printer=machine) for f in job.filaments]
+    return machine, process, filaments or [profiles.default_for("filament", machine)]
+
+
+def _write_presets(resolved: dict[str, dict], filaments: list[dict], work: Path) -> list[str]:
+    """Save resolved presets for the engine; returns the command-line options that load them."""
+    args: list[str] = []
+    paths = []
+    for kind in ("machine", "process"):
+        if kind in resolved:
+            (work / f"{kind}.json").write_text(json.dumps(resolved[kind]), encoding="utf-8")
+            paths.append(str(work / f"{kind}.json"))
+    if paths:
+        args += ["--load-settings", ";".join(paths)]
+    if filaments:
+        paths = []
+        for i, data in enumerate(filaments, start=1):
+            (work / f"filament{i}.json").write_text(json.dumps(data), encoding="utf-8")
+            paths.append(str(work / f"filament{i}.json"))
+        args += ["--load-filaments", ";".join(paths)]
+    return args
+
+
+def _apply_overrides(
+    overrides: dict[str, str], resolved: dict[str, dict], filaments: list[dict], n_plates: int = 1
+) -> set[str]:
+    """Put --set values into the presets they belong to; returns the keys that were used."""
+    used = set()
+    for key, value in overrides.items():
+        if key in PROJECT_KEYS and "process" in resolved:  # per project, not in any preset file
+            per_plate = key in ("wipe_tower_x", "wipe_tower_y")
+            listed = [v.strip() for v in value.split(",")] if key.startswith("flush_volumes") else value
+            resolved["process"][key] = [value] * n_plates if per_plate else listed
+            used.add(key)
+            continue
+        known = {k: {**profiles.app_defaults(k), **resolved[k]} for k in ("process", "machine") if k in resolved}
+        target = next((k for k in known if key in known[k]), None)
+        extra = profiles.app_defaults("filament")
+        if target:
+            resolved[target][key] = coerce(key, known[target][key], value)
+            used.add(key)
+        elif filaments and (key in extra or any(key in f for f in filaments)):
+            for f in filaments:  # filament settings apply to every loaded filament
+                f[key] = coerce(key, f.get(key, extra.get(key, [""])), value)
+            used.add(key)
+    return used
+
+
+def _plate_type(name: str) -> str:
+    if name not in PLATE_TYPES:
+        raise SliceError(f"Unknown plate type {name!r}; choose from {', '.join(PLATE_TYPES)}")
+    return PLATE_TYPES[name]
+
+
+def _default_plate(machine: str) -> str:
+    """The build plate this printer ships with (Textured PEI unless Bambu's data says otherwise)."""
+    wanted = str(profiles.machine_model(machine).get("default_bed_type", ""))
+    return wanted if wanted in PLATE_TYPES.values() else PLATE_TYPES[DEFAULT_PLATE]
+
+
+def _check_plate_fits(machine: str, bed_type: str) -> None:
+    unsupported = str(profiles.machine_model(machine).get("not_support_bed_type", "")).split(";")
+    usable = {k: v for k, v in PLATE_TYPES.items() if not any(v == u or v in u.split(" / ") for u in unsupported)}
+    if bed_type not in usable.values():
+        raise SliceError(f"Bambu has no {bed_type} for {machine}; choose from {', '.join(usable)}")
+
+
+def _object_int(num: int, opts: dict[str, str], key: str, default: int = 1) -> int:
+    return whole(opts[key], f"Object {num}: {key}") if key in opts else default
 
 
 def _resolve_profiles(job: SliceJob, work: Path) -> tuple[list[str], dict[str, str]]:
-    machine = profiles.pick("machine", job.printer)
-    # Bundled A1 mini process/filament names end with "@BBL A1M"; keep picks compatible.
-    tag = _printer_tag(machine)
-    chosen = {"printer": machine}
-    resolved = {"machine": profiles.resolve("machine", machine)}
-    if job.process:
-        chosen["process"] = profiles.pick("process", job.process, must_contain=tag)
-        resolved["process"] = profiles.resolve("process", chosen["process"])
-        # Without this the CLI assumes a Cool Plate, which rejects PETG/ABS/TPU etc.
-        if job.plate_type not in PLATE_TYPES:
-            raise SliceError(f"Unknown plate type {job.plate_type!r}; choose from {', '.join(PLATE_TYPES)}")
-        resolved["process"]["curr_bed_type"] = PLATE_TYPES[job.plate_type]
-        chosen["plate"] = PLATE_TYPES[job.plate_type]
+    machine, process, names = _choose_presets(job)
+    resolved = {"machine": profiles.resolve("machine", machine), "process": profiles.resolve("process", process)}
+    # Without this the CLI assumes a Cool Plate, which rejects PETG/ABS/TPU etc.
+    bed_type = _plate_type(job.plate_type) if job.plate_type else _default_plate(machine)
+    _check_plate_fits(machine, bed_type)
+    resolved["process"]["curr_bed_type"] = bed_type
+    chosen = {"printer": machine, "process": process, "plate": bed_type}
+    width, depth, _ = profiles.bed_size(machine)
+    job.bed = (width, depth)
+    if len(job.colours) > len(names):
+        raise SliceError(f"{len(job.colours)} colours given for {len(names)} filament(s)")
     filaments: list[dict] = []
-    names: list[str] = []
-    for i, query in enumerate(job.filaments or []):
-        name = profiles.pick("filament", query, must_contain=tag)
-        names.append(name)
+    for i, name in enumerate(names):
         data = profiles.resolve("filament", name)
-        colour = (
-            job.colours[i]
-            if i < len(job.colours)
-            else (DEFAULT_COLOURS[i % len(DEFAULT_COLOURS)] if len(job.filaments) > 1 else None)
-        )
-        if colour:
-            colour = colour if colour.startswith("#") else f"#{colour}"
-            data["filament_colour"] = [colour.upper()]
-            data["default_filament_colour"] = [colour.upper()]
+        given = job.colours[i] if i < len(job.colours) else ""
+        shade = colour(given) if given else DEFAULT_COLOURS[i % len(DEFAULT_COLOURS)] if len(names) > 1 else None
+        if shade:
+            data["filament_colour"] = [shade]
+            data["default_filament_colour"] = [shade]
         filaments.append(data)
-    if names:
-        chosen["filament"] = (
-            names[0]
-            if len(names) == 1
-            else ", ".join(
-                f"{i + 1}={n}" + (f" {filaments[i]['filament_colour'][0]}" if "filament_colour" in filaments[i] else "")
-                for i, n in enumerate(names)
-            )
-        )
+    listed = [f"{i}={n} {filaments[i - 1]['filament_colour'][0]}" for i, n in enumerate(names, 1) if len(names) > 1]
+    chosen["filament"] = ", ".join(listed) or names[0]
 
     # Prime-tower position lists hold one entry per plate.
-    n_plates = max([int(o.get("plate", 1)) for o in job.objects.values()] or [1])
-    for key, value in job.overrides.items():
-        if key in PROJECT_KEYS and "process" in resolved:  # per-project, not in any preset file
-            resolved["process"][key] = [value] * n_plates if key != "wipe_tower_rotation_angle" else value
-            continue
-        target = next((k for k in ("process", "machine") if k in resolved and key in resolved[k]), None)
-        in_filament = filaments and key in filaments[0]
-        if target is None and not in_filament:
-            raise SliceError(f"Unknown setting {key!r}. Use `bambu settings` to look up keys.")
-        if target:
-            resolved[target][key] = _coerce(resolved[target][key], value)
-        elif in_filament:
-            for f in filaments:  # filament settings apply to every loaded filament
-                f[key] = _coerce(f[key], value)
+    n_plates = max([_object_int(n, o, "plate") for n, o in job.objects.items()] or [1])
+    unknown = set(job.overrides) - _apply_overrides(job.overrides, resolved, filaments, n_plates)
+    if unknown:
+        raise SliceError(f"Unknown setting {sorted(unknown)[0]!r}. Use `bambu settings` to look up keys.")
 
-    # Multi-colour needs a prime tower. Bambu's default spot (back-left, y≈142 on the A1 mini)
+    # Multi-colour needs a prime tower. Bambu's default spot (back-left, y≈142 on a 180 mm bed)
     # leaves too little room once the tower grows, so start it near the front unless told otherwise.
-    if len(filaments) > 1 and "process" in resolved and "wipe_tower_y" not in job.overrides:
+    if len(filaments) > 1 and _small_bed(job.bed) and "wipe_tower_y" not in job.overrides:
         resolved["process"]["wipe_tower_x"] = [job.overrides.get("wipe_tower_x", "15")] * n_plates
         resolved["process"]["wipe_tower_y"] = ["20"] * n_plates
 
     # Per-object settings must be real process settings.
+    known = {**profiles.app_defaults("process"), **resolved["process"]}
     for num, opts in job.objects.items():
         for key in opts:
-            if key not in OBJECT_KEYS and key not in resolved.get("process", {}):
+            if key not in OBJECT_KEYS and key not in known:
                 raise SliceError(f"Object {num}: {key!r} is not a print (process) setting")
 
     job.resolved_presets = dict(resolved)
     if len(filaments) == 1:  # restore_preset_values only understands single-filament projects
         job.resolved_presets["filament"] = filaments[0]
+    return _write_presets(resolved, filaments, work), chosen
+
+
+def _small_bed(bed: tuple[float, float]) -> bool:
+    return min(bed) < 200
+
+
+def _project_filament(name: str, machine: str) -> str:
+    """The version of a filament preset made for another printer ('Bambu PLA Basic @BBL A1M' → '… P1S')."""
+    if name in profiles.index()["filament"] and profiles.is_compatible("filament", name, machine):
+        return name
+    try:
+        return profiles.pick("filament", name.split(" @")[0], printer=machine)
+    except profiles.ProfileError:
+        return profiles.default_for("filament", machine)
+
+
+def _prepare_project(job: SliceJob, source: Path, work: Path) -> tuple[Path, list[str], dict[str, str], list[str]]:
+    """Apply explicit options to a copy of a saved project, keeping everything else it contains.
+
+    Returns the copy, engine options, the chosen presets and notes for the user."""
+    project = Project(source)
+    notes = []
+    if project.repair():
+        notes.append(
+            "This project was made by bambu-cli 0.2.0 or older and lacked the printer's own start/end G-code; "
+            "it was put back for this run. Fix the file itself with `bambu project-repair`."
+        )
     args: list[str] = []
-    settings = [work / "machine.json"]
-    (work / "machine.json").write_text(json.dumps(resolved["machine"]), encoding="utf-8")
-    if "process" in resolved:
-        (work / "process.json").write_text(json.dumps(resolved["process"]), encoding="utf-8")
-        settings.append(work / "process.json")
-    args += ["--load-settings", ";".join(str(p) for p in settings)]
-    if filaments:
-        paths = []
-        for i, data in enumerate(filaments):
-            p = work / f"filament{i + 1}.json"
-            p.write_text(json.dumps(data), encoding="utf-8")
-            paths.append(str(p))
-        args += ["--load-filaments", ";".join(paths)]
-    return args, chosen
+    chosen: dict[str, str] = {}
+    if job.printer or job.process or job.filaments:
+        cfg = project.config
+        old_machine = str(cfg.get("printer_settings_id", ""))
+        machine = profiles.pick("machine", job.printer) if job.printer else old_machine
+        if machine not in profiles.index()["machine"]:
+            raise SliceError(f"The project's printer {machine!r} isn't installed; give --printer")
+        switched = machine != old_machine
+        names = [profiles.pick("filament", f, printer=machine) for f in job.filaments]
+        current = [str(n) for n in cfg.get("filament_settings_id", [])]
+        if not names and switched:
+            names = [_project_filament(n, machine) for n in current]
+        if names and len(names) != len(current):
+            if len(names) > 1:
+                raise SliceError(f"The project has {len(current)} filament(s); give --filament once or {len(current)}×")
+            names = names * len(current)
+        resolved: dict[str, dict] = {}
+        if switched:
+            resolved["machine"] = profiles.resolve("machine", machine)
+            chosen["printer"] = machine
+        if job.process or switched:
+            name = (
+                profiles.pick("process", job.process, printer=machine)
+                if job.process
+                else profiles.default_for("process", machine)
+            )
+            resolved["process"] = profiles.resolve("process", name)
+            resolved["process"]["curr_bed_type"] = cfg.get("curr_bed_type", _default_plate(machine))
+            if job.plate_type:
+                resolved["process"]["curr_bed_type"] = _plate_type(job.plate_type)
+            chosen["process"] = name
+        filaments = [profiles.resolve("filament", n) for n in names]
+        colours = cfg.get("filament_colour") or []
+        for i, f in enumerate(filaments):
+            shade = colour(job.colours[i]) if i < len(job.colours) and job.colours[i] else None
+            if shade or i < len(colours):
+                f["filament_colour"] = [shade or colours[i]]
+        if names:
+            chosen["filament"] = ", ".join(names)
+        _apply_overrides({k: v for k, v in job.overrides.items() if k not in PROJECT_KEYS}, resolved, filaments)
+        args = _write_presets(resolved, filaments, work)
+        job.arrange = job.arrange or switched  # another bed: the old positions don't mean anything
+    if job.overrides:
+        project.set_settings(job.overrides)
+    if job.plate_type:
+        machine = chosen.get("printer") or str(project.config.get("printer_settings_id", ""))
+        if machine in profiles.index()["machine"]:
+            _check_plate_fits(machine, _plate_type(job.plate_type))
+        project.config["curr_bed_type"] = _plate_type(job.plate_type)
+    if job.colours:
+        project.set_colours(job.colours)
+    geometry = {
+        k: str(v)
+        for k, v in (("scale", job.scale), ("rotate_x", job.rotate_x), ("rotate_y", job.rotate_y),
+                     ("rotate_z", job.rotate_z), ("mirror", job.mirror))
+        if v
+    }  # fmt: skip
+    count = len(project.objects)
+    for num in range(1, count + 1) if geometry else []:
+        project.set_object(num, geometry)
+    for num, opts in job.objects.items():
+        project.set_object(num, opts)
+    if job.copies > 1:
+        for num in range(1, count + 1):
+            project.clone(num, job.copies - 1)
+        job.arrange = True
+    empty = project.empty_plates()
+    if job.slice and empty and len(empty) < len(project.plates):  # the app skips them, the engine refuses them
+        if job.plate in empty:
+            raise SliceError(f"Plate {job.plate} is empty")
+        kept = project.delete_plates(empty)
+        moved = [f"{old} → {new}" for old, new in kept.items() if old != new]
+        job.plate = kept.get(job.plate, job.plate) if job.plate else None
+        renumbered = f"; plates renumbered {', '.join(moved)}" if moved else ""
+        notes.append(f"Left out {len(empty)} empty plate(s){renumbered}")
+    chosen = chosen or {"settings": "from project file"}
+    if chosen.get("printer") is None and "settings" not in chosen:
+        chosen["other settings"] = "from project file"
+    return project.save(work / "input.3mf"), args, chosen, notes
 
 
-def _printer_tag(machine_name: str) -> str | None:
-    tags = {
-        "A1 mini": "A1M",
-        "A1": "A1",
-        "P1S": "P1S",
-        "P1P": "P1P",
-        "X1 Carbon": "X1C",
-        "X1E": "X1E",
-        "P2S": "P2S",
-        "H2D": "H2D",
-        "H2S": "H2S",
-    }
-    for model, tag in tags.items():  # dict order: "A1 mini" checked before "A1"
-        if f"Bambu Lab {model} " in machine_name + " ":
-            return f"@BBL {tag}"
-    return None
+def output_stem(path: Path) -> str:
+    """'bracket-1.5mm.stl' → 'bracket-1.5mm', 'part.gcode.3mf' → 'part'."""
+    name = path.name
+    return name[: -len(".gcode.3mf")] if name.lower().endswith(".gcode.3mf") else path.stem
 
 
 def slice_models(job: SliceJob) -> SliceResult:
+    job = dataclasses.replace(job)  # details are filled in below; leave the caller's job alone
     binary = profiles.studio_binary()
     models = [m.resolve() for m in job.models]
     for m in models:
         if not m.exists():
             raise SliceError(f"Model not found: {m}")
+    if job.copies < 1:
+        raise SliceError("--copies must be 1 or more")
+    if job.scale is not None and job.scale <= 0:
+        raise SliceError("--scale must be above 0")
+    if job.use_project_settings and (len(models) != 1 or not is_project(models[0])):
+        raise SliceError("Using project settings needs exactly one .3mf project saved by Bambu Studio")
     out_dir = job.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    name = job.name or models[0].name.split(".")[0]
+    name = job.name or output_stem(models[0])
     out_name = f"{name}.gcode.3mf" if job.slice else f"{name}.3mf"
 
-    for num in job.objects:
-        if not 1 <= num <= len(models):
-            raise SliceError(f"Object {num} doesn't exist: {len(models)} model(s) given")
-    assemble = job.needs_assemble()
-    if (assemble or job.needs_mesh_edit()) and job.use_project_settings:
-        raise SliceError("Per-object options, mirror and X/Y rotation need STL/OBJ models, not a .3mf project")
+    assemble = not job.use_project_settings and job.needs_assemble()
     if job.merge and job.objects:
         raise SliceError("--merge can't be combined with per-object options")
-    if job.needs_object_pass():
-        return _slice_with_object_pass(job, models, out_dir, name)
+    if not job.use_project_settings:
+        several = len(models) == 1 and not mesh.is_mesh(models[0])  # a STEP/3MF may hold many objects
+        for num in job.objects:
+            if num < 1 or (num > len(models) and not several):
+                raise SliceError(f"Object {num} doesn't exist: {len(models)} model(s) given")
+        if job.needs_mesh_edit() and not assemble and not all(mesh.is_mesh(m) for m in models):
+            return _transform_via_project(job, out_dir, name)
+        if job.needs_object_pass():
+            return _slice_with_object_pass(job, models, out_dir, name)
 
     workdir = (
         contextlib.nullcontext(tempfile.mkdtemp(prefix="bambu-debug-"))
@@ -287,14 +428,16 @@ def slice_models(job: SliceJob) -> SliceResult:
     )
     with workdir as tmp:
         work = Path(tmp)
-        cmd = [str(binary), "--debug", "1"] + (["--slice", "0"] if job.slice else [])
+        cmd = [str(binary), "--debug", "1"]
 
-        chosen: dict[str, str] = {}
-        if not job.use_project_settings:
-            extra, chosen = _resolve_profiles(job, work)
-            cmd += extra
+        notes: list[str] = []
+        if job.use_project_settings:
+            source, extra, chosen, notes = _prepare_project(job, models[0], work)
         else:
-            chosen = {"settings": "from project file"}
+            extra, chosen = _resolve_profiles(job, work)
+        if job.slice:
+            cmd += ["--slice", str(job.plate or 0)]
+        cmd += extra
 
         if assemble:
             asm = _build_assemble_list(job, models, work)
@@ -310,20 +453,24 @@ def slice_models(job: SliceJob) -> SliceResult:
             if job.orient:
                 cmd += ["--orient", "1"]
             cmd += ["--arrange", "1" if job.arrange else "0"]
-            if job.scale:
-                cmd += ["--scale", str(job.scale)]
-            if job.rotate_z:
+            if job.allow_rotations:
+                cmd += ["--allow-rotations"]
+            if job.rotate_z and not job.use_project_settings:
                 cmd += ["--rotate", str(job.rotate_z)]
             if job.merge:
                 cmd += ["--assemble"]
             if job.skip:
-                if len(models) != 1 or not models[0].name.lower().endswith(".3mf"):
+                if not job.use_project_settings:
                     raise SliceError("--skip works on a .3mf project")
-                cmd += ["--skip-objects", ",".join(_identify_ids(models[0], job.skip))]
-            sources = [_prepare_mesh(job, m, i + 1, work) if job.needs_mesh_edit() else m for i, m in enumerate(models)]
+                cmd += ["--skip-objects", ",".join(_identify_ids(source, job.skip))]
+            edit = job.needs_mesh_edit() and not job.use_project_settings
+            sources = [
+                _prepare_mesh(job, m, i, work) if edit else _readable(m, work / f"in{i}")
+                for i, m in enumerate(models, start=1)
+            ]
             # Copies: load each model N times and let arrange place them. (--repetitions is
             # rejected by A1 profiles; --clone-objects writes unescaped XML that breaks re-opening.)
-            load_list = [m for m in sources for _ in range(max(1, job.copies))]
+            load_list = [source] if job.use_project_settings else [m for m in sources for _ in range(job.copies)]
 
         # Bambu Studio writes its temp files relative to the working directory and joins
         # --outputdir with the --export-3mf name, so run inside the work dir with a bare name.
@@ -346,27 +493,31 @@ def slice_models(job: SliceJob) -> SliceResult:
         result_file = work / "result.json"
         raw = json.loads(result_file.read_text()) if result_file.exists() else {}
         if proc.returncode != 0 or raw.get("return_code", 1) != 0 or not (work / out_name).exists():
-            msg = raw.get("error_string") or _last_error(proc.stdout + proc.stderr)
-            raise SliceError(f"Slicing failed: {msg}")
+            log = proc.stdout + proc.stderr
+            raise SliceError(f"Slicing failed: {_reason(log) or raw.get('error_string') or _last_error(log)}")
 
         final = out_dir / out_name
         if final.resolve() in models:
             raise SliceError(f"Output would overwrite the input {final}; use --name or --out")
+        if not job.slice:
+            _keep_backup(final, notes)
         shutil.move(str(work / out_name), final)
 
     clean_project(final)
     fix_object_filaments(final)
     if job.resolved_presets:
         restore_preset_values(final, job.resolved_presets)
-    preview = extract_preview(final, out_dir / f"{name}.png")
+    preview = extract_preview(final, out_dir / f"{name}.png", job.plate or 1)
+    if job.slice:
+        _name_printer(final)
     if not job.slice:
         return SliceResult(
-            output=final, preview=preview, seconds=0, filament_g=0, layers=None, profiles=chosen, raw=raw
+            output=final, preview=preview, seconds=0, filament_g=0, layers=None, profiles=chosen, raw=raw, notes=notes
         )
     plates = raw.get("sliced_plates", [])
     seconds = sum(p.get("main_predication", 0) for p in plates)
     grams = sum(f.get("total_used_g", 0) for p in plates for f in p.get("filaments", []))
-    info = read_3mf_info(final)
+    info = gcode.info(final, job.plate or plates[0].get("id", 1) if plates else 1)
     multi = len(plates) > 1  # the G-code header only describes plate 1
     return SliceResult(
         output=final,
@@ -376,7 +527,56 @@ def slice_models(job: SliceJob) -> SliceResult:
         layers=None if multi else info.get("layers"),
         profiles=chosen,
         raw=raw,
+        total_seconds=sum(p.get("total_predication", 0) for p in plates) if multi else info.get("total_seconds"),
+        notes=notes,
     )
+
+
+def _name_printer(path: Path) -> None:
+    """Fill in which printer model the file is for, as the app does; the headless engine leaves it empty."""
+    with zipfile.ZipFile(path) as z:
+        if _INFO not in z.namelist() or _CONFIG not in z.namelist():
+            return
+        machine = json.loads(z.read(_CONFIG)).get("printer_settings_id")
+        root = ET.fromstring(z.read(_INFO))
+    if machine not in profiles.index()["machine"]:
+        return
+    model_id = str(profiles.machine_model(machine).get("model_id", ""))
+    for el in root.iter("metadata"):
+        if el.get("key") == "printer_model_id" and not el.get("value"):
+            el.set("value", model_id)
+    replace_entries(path, {_INFO: b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")})
+
+
+def backup_name(path: Path) -> Path:
+    """'car.3mf' → 'car.bak.3mf', or bak2, bak3 … so an earlier backup is never replaced."""
+    stem, n = path.name[:-4], 1
+    while (spare := path.with_name(f"{stem}.bak{n if n > 1 else ''}.3mf")).exists():
+        n += 1
+    return spare
+
+
+def _keep_backup(path: Path, notes: list[str]) -> None:
+    """Someone may have edited the previous project in the app: keep it next to the new one."""
+    if path.exists():
+        backup = backup_name(path)
+        os.replace(path, backup)
+        notes.append(f"The previous {path.name} was kept as {backup.name}")
+
+
+def _transform_via_project(job: SliceJob, out_dir: Path, name: str) -> SliceResult:
+    """Scale, mirror or turn models we can't edit as a mesh (.3mf, .amf, .glb …): make a project, change it there."""
+    if any("mirror" in o for o in job.objects.values()):
+        raise SliceError("Mirroring single objects needs STL, OBJ or STEP files; or use `bambu project-set` afterwards")
+    plain = dataclasses.replace(job, scale=None, mirror=None, rotate_x=None, rotate_y=None, plate=None, slice=False)
+    with tempfile.TemporaryDirectory(prefix="bambu-transform-") as tmp:
+        first = slice_models(dataclasses.replace(plain, out_dir=Path(tmp), name="models"))
+        change = SliceJob(models=[first.output], out_dir=out_dir, name=name, use_project_settings=True, orient=False,
+                          arrange=job.arrange, allow_rotations=job.allow_rotations, plate=job.plate, slice=job.slice,
+                          scale=job.scale, mirror=job.mirror, rotate_x=job.rotate_x, rotate_y=job.rotate_y)  # fmt: skip
+        result = slice_models(change)
+    result.profiles = first.profiles
+    return result
 
 
 def _slice_with_object_pass(job: SliceJob, models: list[Path], out_dir: Path, name: str) -> SliceResult:
@@ -385,19 +585,27 @@ def _slice_with_object_pass(job: SliceJob, models: list[Path], out_dir: Path, na
     Bambu's engine arranges and slices in one run and only knows per-object settings from a
     project, so: export the arranged project, edit its objects, and (if slicing) slice it.
     """
-    project_job = dataclasses.replace(job, slice=False, objects={}, name=f"{name}.arranged")
+    mirrors = {n: {"mirror": o["mirror"]} for n, o in job.objects.items() if "mirror" in o}
+    project_job = dataclasses.replace(job, slice=False, objects=mirrors, name=f"{name}.arranged", plate=None)
     project_job.resolved_presets = {}
     with tempfile.TemporaryDirectory(prefix="bambu-objpass-") as tmp:
         arranged = slice_models(dataclasses.replace(project_job, out_dir=Path(tmp)))
-        counts = [max(1, job.copies)] * len(models)
-        apply_object_options(arranged.output, job.objects, counts, n_filaments=len(job.filaments))
+        counts = [job.copies] * len(models)
+        in_project = len(Project(arranged.output).objects)
+        if len(models) == 1 and job.copies == 1:
+            counts = [1] * in_project  # a STEP/3MF with several objects: number them directly
+            missing = [n for n in job.objects if n > in_project]
+            if missing:
+                raise SliceError(f"Object {missing[0]} doesn't exist: {models[0].name} has {in_project} object(s)")
+        apply_object_options(arranged.output, job.objects, counts, n_filaments=max(1, len(job.filaments)))
         # With several filaments the first arrange didn't know which objects use which colour,
         # so it left no room for the prime tower: arrange again now that it does.
         rearrange = len(job.filaments) > 1 and job.arrange
-        if len(job.filaments) > 1:
+        if len(job.filaments) > 1 and _small_bed(Project(arranged.output).bed):
             _spread_prime_tower(arranged.output, job.overrides, spare=rearrange)
         if not job.slice and not rearrange:
             final = out_dir / f"{name}.3mf"
+            _keep_backup(final, arranged.notes)
             shutil.move(str(arranged.output), final)
             preview = extract_preview(final, out_dir / f"{name}.png")
             arranged.profiles["objects tuned"] = str(len(job.objects))
@@ -410,6 +618,8 @@ def _slice_with_object_pass(job: SliceJob, models: list[Path], out_dir: Path, na
                 use_project_settings=True,
                 orient=False,
                 arrange=rearrange,
+                allow_rotations=job.allow_rotations,
+                plate=job.plate,
                 slice=job.slice,
             )
         )
@@ -431,16 +641,6 @@ def _set_meta(el: ET.Element, key: str, value: str) -> None:
         el.insert(len(el.findall("metadata")), ET.Element("metadata", key=key, value=value))
     else:
         m.set("value", value)
-
-
-def _rewrite_zip(path: Path, replace: dict[str, bytes]) -> None:
-    with zipfile.ZipFile(path) as z:
-        items = [(info, replace.get(info.filename, z.read(info.filename))) for info in z.infolist()]
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-        for info, data in items:
-            z.writestr(info, data)
-    tmp.replace(path)
 
 
 def apply_object_options(
@@ -470,7 +670,7 @@ def apply_object_options(
             continue
         for key, value in wanted.items():
             if key == "filament":
-                if not 1 <= int(value) <= n_filaments:
+                if not 1 <= whole(value, f"Object {num}: filament") <= n_filaments:
                     raise SliceError(f"Object {num}: filament {value} isn't loaded (use --filament once per filament)")
                 _set_meta(obj, "extruder", value)
                 for part in obj.findall("part"):
@@ -479,7 +679,7 @@ def apply_object_options(
                 _set_meta(obj, key, value)
         changed += 1
     xml = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")
-    _rewrite_zip(project, {"Metadata/model_settings.config": xml})
+    replace_entries(project, {"Metadata/model_settings.config": xml})
     return changed
 
 
@@ -501,66 +701,21 @@ def _spread_prime_tower(project: Path, overrides: dict[str, str], *, spare: bool
 def set_project_settings(project: Path, values: dict[str, object]) -> None:
     cfg = json.loads(zipfile.ZipFile(project).read("Metadata/project_settings.config"))
     cfg.update(values)
-    _rewrite_zip(project, {"Metadata/project_settings.config": json.dumps(cfg, indent=4).encode("utf-8")})
+    replace_entries(project, {"Metadata/project_settings.config": json.dumps(cfg, indent=4).encode("utf-8")})
 
 
-def edit_project(
-    project: Path,
-    out: Path,
-    *,
-    settings: dict[str, str],
-    objects: dict[int, dict[str, str]],
-) -> dict:
-    """Change settings of a saved project without re-arranging it (the `project-set` command).
-
-    Global settings go into the project config (values keep Bambu's list/string shape);
-    per-object options (filament, any print setting) go onto objects, numbered 1, 2, 3 … in
-    the order they appear in the project.
-    """
-    if not project.exists():
-        raise SliceError(f"Project not found: {project}")
-    if project.name.lower().endswith(".gcode.3mf"):
-        raise SliceError("That's a sliced file; edit the .3mf project and slice it again")
-    try:
-        cfg = json.loads(zipfile.ZipFile(project).read("Metadata/project_settings.config"))
-    except (KeyError, zipfile.BadZipFile, ValueError) as e:
-        raise SliceError(f"{project.name} is not a Bambu Studio project") from e
-    if out.resolve() != project.resolve():
-        shutil.copyfile(project, out)
-    new: dict[str, object] = {}
-    for key, value in settings.items():
-        if key not in cfg and key not in PROJECT_KEYS:
-            raise SliceError(f"Unknown setting {key!r}. Use `bambu settings` to look up keys.")
-        cur = cfg.get(key)
-        new[key] = _coerce(cur, value) if cur is not None else value
-    if new:
-        set_project_settings(out, new)
-    changed = 0
-    if objects:
-        n_obj = len(_object_elements(ET.fromstring(zipfile.ZipFile(out).read("Metadata/model_settings.config"))))
-        bad = [n for n in objects if not 1 <= n <= n_obj]
-        if bad:
-            raise SliceError(f"Object(s) {bad} don't exist; the project has {n_obj} object(s)")
-        for opts in objects.values():
-            for key in opts:
-                if key in PLACEMENT_KEYS or key == "mirror":
-                    raise SliceError(f"{key!r} can't be changed in a saved project; move/mirror it in the app")
-                if key != "filament" and key not in cfg:
-                    raise SliceError(f"{key!r} is not a print setting")
-        n_fil = len(cfg.get("filament_settings_id", [])) or 1
-        changed = apply_object_options(out, objects, [1] * n_obj, n_filaments=n_fil)
-    return {
-        "project": str(out),
-        "settings_changed": sorted(new),
-        "objects_changed": changed,
-        "plates": _plate_count(out),
-    }
+def _readable(model: Path, folder: Path) -> Path:
+    """Bambu's headless engine can't open STEP files (only the app can): hand it a mesh of them."""
+    if not mesh.is_step(model):
+        return model
+    folder.mkdir(parents=True, exist_ok=True)
+    return mesh.write_stl(mesh.read(model), folder / f"{model.stem}.stl")
 
 
 def _prepare_mesh(job: SliceJob, model: Path, num: int, work: Path, *, bake: bool = False):
-    """Write a transformed copy of an STL/OBJ (mirror, X/Y rotation; with bake=True also Z
-    rotation and scale, for assemble mode which has no such options). Returns its path, or
-    (path, bbox) when bake=True."""
+    """Write a transformed copy of a mesh (mirror, scale, X/Y rotation; with bake=True also Z
+    rotation, for assemble mode which has no such option). Returns its path, or (path, bbox)
+    when bake=True."""
     opts = job.objects.get(num, {})
     mirror = opts.get("mirror") or job.mirror
     try:
@@ -571,11 +726,13 @@ def _prepare_mesh(job: SliceJob, model: Path, num: int, work: Path, *, bake: boo
             rotate_x=job.rotate_x,
             rotate_y=job.rotate_y,
             rotate_z=job.rotate_z if bake else None,
-            scale=job.scale if bake else None,
+            scale=job.scale,
         )
     except mesh.MeshError as e:
         raise SliceError(str(e)) from e
-    out = mesh.write_stl(tris, work / f"model{num}_{model.stem}.stl")
+    folder = work / f"in{num}"  # the file name becomes the object's name in the app
+    folder.mkdir(exist_ok=True)
+    out = mesh.write_stl(tris, folder / f"{model.stem}.stl")
     return (out, mesh.bbox(tris)) if bake else out
 
 
@@ -591,15 +748,15 @@ def _build_assemble_list(job: SliceJob, models: list[Path], work: Path) -> dict:
     for num, model in enumerate(models, start=1):
         opts = job.objects.get(num, {})
         path, ((x0, y0, z0), (x1, y1, z1)) = _prepare_mesh(job, model, num, work, bake=True)
-        plate = int(opts.get("plate", 1))
-        filament = int(opts.get("filament", 1))
+        plate = _object_int(num, opts, "plate")
+        filament = _object_int(num, opts, "filament")
         if filament < 1 or filament > max(1, len(job.filaments)):
             raise SliceError(f"Object {num}: filament {filament} isn't loaded (use --filament once per filament)")
         has_xy = "x" in opts or "y" in opts
         if has_xy and job.copies > 1:
             raise SliceError(f"Object {num}: exact x/y can't be combined with --copies")
-        cx = float(opts.get("x", 90))  # default: bed centre of the A1 mini (180 x 180)
-        cy = float(opts.get("y", 90))
+        cx = number(opts["x"], f"Object {num}: x") if "x" in opts else job.bed[0] / 2
+        cy = number(opts["y"], f"Object {num}: y") if "y" in opts else job.bed[1] / 2
         params = {k: v for k, v in opts.items() if k not in OBJECT_KEYS}
         for _ in range(max(1, job.copies)):
             w, d = x1 - x0, y1 - y0
@@ -619,6 +776,8 @@ def _build_assemble_list(job: SliceJob, models: list[Path], work: Path) -> dict:
             placed.setdefault(plate, []).append(has_xy)
 
     out = []
+    if min(plates) < 1:
+        raise SliceError("Plates are numbered from 1")
     for n in range(1, max(plates) + 1):
         objs = plates.get(n)
         if not objs:
@@ -630,9 +789,15 @@ def _build_assemble_list(job: SliceJob, models: list[Path], work: Path) -> dict:
     return {"plates": out}
 
 
-BED = 180.0  # A1 mini bed size (mm)
 TOWER_W, TOWER_D = 45.0, 55.0  # prime tower footprint incl. brim, with room to grow
-TOWER_SPOTS = [(15, 20), (BED - 15 - TOWER_W, 20), (15, BED - 20 - TOWER_D), (BED - 15 - TOWER_W, BED - 20 - TOWER_D)]
+
+
+def _tower_spots(bed: tuple[float, float]) -> list[tuple[float, float]]:
+    """Front-left, front-right, back-left, back-right. Bigger printers reserve the front-left corner."""
+    w, d = bed
+    left = 15 if _small_bed(bed) else 35
+    front = 20 if _small_bed(bed) else 35
+    return [(left, front), (w - 15 - TOWER_W, front), (left, d - 20 - TOWER_D), (w - 15 - TOWER_W, d - 20 - TOWER_D)]
 
 
 def _place_prime_tower(job: SliceJob, asm: dict, work: Path) -> None:
@@ -641,14 +806,15 @@ def _place_prime_tower(job: SliceJob, asm: dict, work: Path) -> None:
     if len(job.filaments) < 2 or "wipe_tower_y" in job.overrides or not (work / "process.json").exists():
         return
     proc = json.loads((work / "process.json").read_text())
+    spots = _tower_spots(job.bed)
     xs, ys = [], []
     for plate in asm["plates"]:
-        spot = TOWER_SPOTS[0]
+        spot = spots[0]
         if not plate["need_arrange"]:
             rects = [o["_rect"] for o in plate["objects"]]
             free = [
                 s
-                for s in TOWER_SPOTS
+                for s in spots
                 if not any(
                     s[0] < r[2] + 5 and r[0] - 5 < s[0] + TOWER_W and s[1] < r[3] + 5 and r[1] - 5 < s[1] + TOWER_D
                     for r in rects
@@ -684,12 +850,16 @@ def _identify_ids(project: Path, numbers: list[int]) -> list[str]:
 
 def model_info(path: Path) -> dict:
     """Size, bounding box, volume, facet count and manifold check via the engine's --info."""
-    proc = subprocess.run(
-        [str(profiles.studio_binary()), "--info", str(path.resolve())],
-        capture_output=True,
-        text=True,
-        cwd=path.resolve().parent,
-    )
+    if not path.exists():
+        raise SliceError(f"Model not found: {path}")
+    with tempfile.TemporaryDirectory(prefix="bambu-info-") as tmp:  # the engine drops a result.json where it runs
+        proc = subprocess.run(
+            [str(profiles.studio_binary()), "--info", str(_readable(path.resolve(), Path(tmp)))],
+            capture_output=True,
+            text=True,
+            cwd=tmp,
+            timeout=TIMEOUT,
+        )
     info: dict = {}
     for line in proc.stdout.splitlines():
         if "=" in line and not line.startswith("["):
@@ -705,6 +875,9 @@ def model_info(path: Path) -> dict:
 
 def export_stl(models: list[Path], out_dir: Path, *, separate: bool, name: str | None = None) -> list[Path]:
     """Export models (or a project's objects) as STL: one merged file, or one per object."""
+    for m in models:
+        if not m.exists():
+            raise SliceError(f"Model not found: {m}")
     out_dir = out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="bambu-stl-") as tmp:
@@ -715,21 +888,22 @@ def export_stl(models: list[Path], out_dir: Path, *, separate: bool, name: str |
             cmd += ["--export-stls", str(work / "stls")]
         else:
             cmd += ["--assemble", "--export-stl", "--outputdir", str(work)]
-        cmd += [str(m.resolve()) for m in models]
-        proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True)
+        cmd += [str(_readable(m.resolve(), work / f"in{i}")) for i, m in enumerate(models)]
+        proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=TIMEOUT)
         # --export-stls writes into the given folder; --export-stl writes <outputdir>/stl/obj_1_Assembly.stl
         produced = sorted((work / ("stls" if separate else "stl")).glob("*.stl"))
         if not produced:
             raise SliceError(f"STL export failed: {_last_error(proc.stdout + proc.stderr)}")
         results = []
         for p in produced:
-            target = out_dir / (p.name if separate else f"{name or models[0].name.split('.')[0]}-merged.stl")
+            target = out_dir / (p.name if separate else f"{name or output_stem(models[0])}-merged.stl")
             shutil.move(str(p), target)
             results.append(target)
     return results
 
 
-_META_LINE = re.compile(r'^(\s*)<metadata key="([^"]+)" value="(.*)"/>\s*$')
+_SETTINGS, _CONFIG = "Metadata/model_settings.config", "Metadata/project_settings.config"
+_INFO = "Metadata/slice_info.config"
 # Object/part identity keys that must stay even if a same-named global setting exists.
 _KEEP_OBJECT_KEYS = {
     "name",
@@ -747,51 +921,56 @@ _KEEP_OBJECT_KEYS = {
 def clean_project(path: Path) -> int:
     """Repair a CLI-exported 3MF so Bambu Studio (GUI and CLI) can open it.
 
-    The headless exporter copies every global print setting onto each object as an
-    override, and writes list values with unescaped quotes (invalid XML). We drop the
-    overrides that duplicate project settings — so objects follow the global settings
-    the user edits in the app — and escape any remaining values. Returns lines removed.
+    The headless exporter copies every global setting onto each object as an override, and
+    writes list values with unescaped quotes (invalid XML). We escape those, then drop the
+    overrides that duplicate the global setting — so objects follow the settings the user edits
+    in the app — and filament/printer settings, which an object can't override. Settings on
+    modifiers are always the user's own and stay. Returns the number of overrides removed.
     """
     with zipfile.ZipFile(path) as z:
-        items = [(info, z.read(info.filename)) for info in z.infolist()]
-    names = {i.filename for i, _ in items}
-    if "Metadata/model_settings.config" not in names:
-        return 0
-    project: dict = {}
-    for info, data in items:
-        if info.filename == "Metadata/project_settings.config":
-            project = json.loads(data)
+        if _SETTINGS not in z.namelist():
+            return 0
+        text = z.read(_SETTINGS).decode("utf-8")
+        project = json.loads(z.read(_CONFIG)) if _CONFIG in z.namelist() else {}
+    root = ET.fromstring(escape_values(text).encode("utf-8"))
 
+    not_per_object = _non_process_keys(project)
     removed = 0
-    out_items = []
-    for info, data in items:
-        if info.filename == "Metadata/model_settings.config":
-            lines = []
-            for line in data.decode("utf-8").splitlines():
-                m = _META_LINE.match(line)
-                if m:
-                    indent, key, value = m.groups()
-                    # Drop only copies of the global value; keep real per-object overrides.
-                    if (
-                        key in project
-                        and key not in _KEEP_OBJECT_KEYS
-                        and _matches_global(html.unescape(value), project[key])
-                    ):
-                        removed += 1
-                        continue
-                    if '"' in value or "<" in value or "&" in value and "&amp;" not in value:
-                        value = html.escape(html.unescape(value), quote=True)
-                        line = f'{indent}<metadata key="{key}" value="{value}"/>'
-                lines.append(line)
-            data = ("\n".join(lines) + "\n").encode("utf-8")
-        out_items.append((info, data))
-
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-        for info, data in out_items:
-            z.writestr(info, data)
-    tmp.replace(path)
+    for obj in root.findall("object"):
+        kept: set[str] = set()
+        for el in (obj, *(p for p in obj.findall("part") if p.get("subtype", "normal_part") == "normal_part")):
+            for entry in list(el.findall("metadata")):
+                key = entry.get("key")
+                if not key or key in _KEEP_OBJECT_KEYS:
+                    continue
+                same = key in project and _matches_global(entry.get("value", ""), project[key])
+                # A part may set the global value on purpose when its object overrides it.
+                if key in not_per_object or (same and key not in kept):
+                    el.remove(entry)
+                    removed += 1
+                elif el is obj:
+                    kept.add(key)
+    xml = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")
+    replace_entries(path, {_SETTINGS: xml})
     return removed
+
+
+def _non_process_keys(project: dict) -> set[str]:
+    """Filament and printer settings of this project (never valid as per-object overrides)."""
+    keys = {"compatible_printers", "print_compatible_printers"}
+    try:
+        index = profiles.index()
+        process = project.get("print_settings_id")
+        owners = [("machine", project.get("printer_settings_id"))]
+        owners += [("filament", n) for n in project.get("filament_settings_id") or []]
+        for kind, name in owners:
+            if name in index[kind]:
+                keys |= set(profiles.resolve(kind, name))
+        if process in index["process"]:
+            keys -= set(profiles.all_settings("process", process)) - {"compatible_printers"}
+    except profiles.ProfileError:
+        pass
+    return keys - _KEEP_OBJECT_KEYS
 
 
 def _matches_global(obj_value: str, global_value) -> bool:
@@ -810,14 +989,10 @@ def fix_object_filaments(path: Path) -> int:
     and are named "assemble_N"; the app then shows them as filament 1 and mixes colours.
     For single-part objects we copy the part's extruder (and name) up to the object.
     """
-    import xml.etree.ElementTree as ET
-
     with zipfile.ZipFile(path) as z:
-        items = [(info, z.read(info.filename)) for info in z.infolist()]
-    idx = next((i for i, (info, _) in enumerate(items) if info.filename == "Metadata/model_settings.config"), None)
-    if idx is None:
-        return 0
-    root = ET.fromstring(items[idx][1])
+        if _SETTINGS not in z.namelist():
+            return 0
+        root = ET.fromstring(z.read(_SETTINGS))
     changed = 0
 
     def meta(el, key):
@@ -854,13 +1029,9 @@ def fix_object_filaments(path: Path) -> int:
             changed += 1
     if not changed:
         return 0
-    data = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")
-    items[idx] = (items[idx][0], data)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-        for info, d in items:
-            z.writestr(info, d)
-    tmp.replace(path)
+    replace_entries(
+        path, {_SETTINGS: b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8")}
+    )
     return changed
 
 
@@ -880,11 +1051,9 @@ def restore_preset_values(path: Path, resolved: dict[str, dict]) -> int:
     Only values that are a truncation/reformat of the preset value are touched.
     """
     with zipfile.ZipFile(path) as z:
-        items = [(info, z.read(info.filename)) for info in z.infolist()]
-    target = next((i for i, (info, _) in enumerate(items) if info.filename == "Metadata/project_settings.config"), None)
-    if target is None:
-        return 0
-    project = json.loads(items[target][1])
+        if _CONFIG not in z.namelist():
+            return 0
+        project = json.loads(z.read(_CONFIG))
     fixed = 0
     for preset in resolved.values():
         for key, want in preset.items():
@@ -896,13 +1065,7 @@ def restore_preset_values(path: Path, resolved: dict[str, dict]) -> int:
                 fixed += 1
     if not fixed:
         return 0
-    info, _ = items[target]
-    items[target] = (info, json.dumps(project, indent=4).encode("utf-8"))
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-        for i, data in items:
-            z.writestr(i, data)
-    tmp.replace(path)
+    replace_entries(path, {_CONFIG: json.dumps(project, indent=4).encode("utf-8")})
     return fixed
 
 
@@ -924,6 +1087,17 @@ def _last_error(log: str) -> str:
     return lines[-1].split("]")[-1].strip() if lines else "unknown error (see Bambu Studio log)"
 
 
+def _reason(log: str) -> str:
+    """What the engine found wrong; its result file only holds a general sentence."""
+    for ln in log.splitlines():
+        if "got error when validate:" in ln:
+            return ln.split("got error when validate:")[1].strip()
+    for ln in log.splitlines():
+        if ln.startswith("The print is empty"):
+            return "the model has nothing thick enough to print at this size, or lies outside the bed"
+    return ""
+
+
 def extract_preview(gcode_3mf: Path, dest: Path, plate: int = 1) -> Path | None:
     try:
         with zipfile.ZipFile(gcode_3mf) as z:
@@ -932,45 +1106,3 @@ def extract_preview(gcode_3mf: Path, dest: Path, plate: int = 1) -> Path | None:
         return None
     dest.write_bytes(data)
     return dest
-
-
-def read_3mf_info(gcode_3mf: Path, plate: int = 1) -> dict:
-    """Pull print time, filament use and layer count from the G-code header."""
-    info: dict = {}
-    try:
-        with zipfile.ZipFile(gcode_3mf) as z:
-            names = z.namelist()
-            info["plates"] = sorted(
-                int(n.split("_")[1].split(".")[0])
-                for n in names
-                if n.startswith("Metadata/plate_") and n.endswith(".gcode")
-            )
-            with z.open(f"Metadata/plate_{plate}.gcode") as fh:
-                for i, line in enumerate(fh):
-                    if i > 400:
-                        break
-                    text = line.decode("utf-8", "replace").strip()
-                    if "model printing time:" in text:
-                        info["time_text"] = text.split("model printing time:")[1].split(";")[0].strip()
-                        info["seconds"] = _parse_duration(info["time_text"])
-                    elif text.startswith("; total filament weight [g]"):
-                        info["filament_g"] = float(text.split(":")[1].split(",")[0])
-                    elif text.startswith("; total layer number:"):
-                        info["layers"] = int(text.split(":")[1])
-                    elif text.startswith("; printer_model ="):
-                        info["printer_model"] = text.split("=", 1)[1].strip()
-    except (KeyError, zipfile.BadZipFile, FileNotFoundError, ValueError):
-        pass
-    return info
-
-
-def _parse_duration(text: str) -> float:
-    total = 0.0
-    for part in text.split():
-        unit = part[-1]
-        try:
-            val = float(part[:-1])
-        except ValueError:
-            continue
-        total += val * {"d": 86400, "h": 3600, "m": 60, "s": 1}.get(unit, 0)
-    return total

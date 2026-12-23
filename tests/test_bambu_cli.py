@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from bambu_cli import app, mesh, profiles, slicer
+from bambu_cli import app, gcode, mesh, profiles, slicer
 from bambu_cli.cli import main
+from bambu_cli.project import coerce
 
 try:
     profiles.studio_binary()
@@ -66,17 +67,18 @@ def test_resolve_merges_inheritance():
 
 @needs_studio
 def test_pick_prefers_printer_specific_profile():
-    assert profiles.pick("filament", "PLA Basic", must_contain="@BBL A1M") == "Bambu PLA Basic @BBL A1M"
+    assert profiles.pick("filament", "PLA Basic", printer="Bambu Lab A1 mini 0.4 nozzle") == "Bambu PLA Basic @BBL A1M"
 
 
 def test_coerce_list_values():
-    assert slicer._coerce(["10", "10"], "5") == ["5", "5"]
-    assert slicer._coerce(["10"], "1,2") == ["1", "2"]
-    assert slicer._coerce("15%", "30%") == "30%"
+    assert coerce("nozzle_temperature", ["10", "10"], "5") == ["5", "5"]
+    assert coerce("nozzle_temperature", ["10"], "1,2") == ["1", "2"]
+    assert coerce("sparse_infill_density", "15%", "30%") == "30%"
+    assert coerce("filament_start_gcode", ["a"], "G1 X1, Y2\\nM400") == ["G1 X1, Y2\nM400"]  # never split
 
 
 def test_parse_duration():
-    assert slicer._parse_duration("1h 2m 3s") == 3723
+    assert gcode.parse_duration("1h 2m 3s") == 3723
     assert slicer.fmt_duration(736) == "12m 16s"
 
 
@@ -144,10 +146,10 @@ def test_slice_and_project_roundtrip(cube, tmp_path, isolated_user_presets):
         )
         == 0
     )
-    info = slicer.read_3mf_info(out / "cube.gcode.3mf")
+    info = gcode.info(out / "cube.gcode.3mf")
     assert info["seconds"] > 0 and info["filament_g"] > 0
-    gcode = zipfile.ZipFile(out / "cube.gcode.3mf").read("Metadata/plate_1.gcode").decode()
-    assert "; wall_loops = 3" in gcode and "; curr_bed_type = Textured PEI Plate" in gcode
+    text = zipfile.ZipFile(out / "cube.gcode.3mf").read("Metadata/plate_1.gcode").decode()
+    assert "; wall_loops = 3" in text and "; curr_bed_type = Textured PEI Plate" in text
 
     assert main(["project", str(cube), "-o", str(out), "--no-app-defaults", "--name", "proj"]) == 0
     assert main(["slice", str(out / "proj.3mf"), "-o", str(out), "--name", "proj-sliced"]) == 0
@@ -235,11 +237,11 @@ def test_per_object_features(cube, tmp_path, isolated_user_presets):
     def meta(el, k):
         return next((m.get("value") for m in el.findall("metadata") if m.get("key") == k), None)
 
-    objs = {meta(o, "name"): o for o in root.findall("object")}
-    assert not any(n.startswith("assemble_") for n in objs)  # real names, not assemble_N
-    for o in objs.values():  # object & part agree on filament
+    objs = root.findall("object")
+    assert {meta(o, "name") for o in objs} == {"cube_1"}  # real names, not assemble_N
+    for o in objs:  # object & part agree on filament
         assert meta(o, "extruder") == meta(o.find("part"), "extruder")
-    second = next(o for n, o in objs.items() if n.startswith("model2"))
+    second = next(o for o in root.findall("object") if meta(o, "extruder") == "2")
     assert meta(second, "extruder") == "2" and meta(second, "sparse_infill_density") == "100%"
     colours = json.loads(z.read("Metadata/project_settings.config"))["filament_colour"]
     assert colours == ["#FFFFFF", "#FF0000"]
@@ -317,17 +319,15 @@ def test_project_set(tmp_path, isolated_user_presets):
     a = _box(tmp_path / "a.stl", 20, 20, 10)
     out = tmp_path / "o"
     assert main(["project", str(a), str(a), "-o", str(out), "--no-app-defaults", "--name", "p"]) == 0
-    res = slicer.edit_project(out / "p.3mf", out / "q.3mf", settings={"enable_support": "1"},
-                              objects={2: {"sparse_infill_density": "60%"}})  # fmt: skip
-    assert res["settings_changed"] == ["enable_support"] and res["objects_changed"] == 1
-    assert [o["infill"] for o in _objects(out / "q.3mf")] == [None, "60%"]
-    cfg = json.loads(zipfile.ZipFile(out / "q.3mf").read("Metadata/project_settings.config"))
+    p, q, r = (str(out / f"{n}.3mf") for n in "pqr")
+    assert main(["project-set", p, "-o", q, "--set", "enable_support=1", "--obj", "2:sparse_infill_density=60%"]) == 0
+    assert [o["infill"] for o in _objects(q)] == [None, "60%"]
+    cfg = json.loads(zipfile.ZipFile(q).read("Metadata/project_settings.config"))
     assert cfg["enable_support"] == "1"
-    assert [o["infill"] for o in _objects(out / "p.3mf")] == [None, None]  # original untouched
-    with pytest.raises(slicer.SliceError):
-        slicer.edit_project(out / "p.3mf", out / "r.3mf", settings={"no_such": "1"}, objects={})
-    with pytest.raises(slicer.SliceError):
-        slicer.edit_project(out / "p.3mf", out / "r.3mf", settings={}, objects={1: {"x": "50"}})
+    assert [o["infill"] for o in _objects(p)] == [None, None]  # original untouched
+    assert main(["project-set", p, "-o", r, "--set", "no_such=1"]) == 1
+    assert main(["project-set", p, "-o", r, "--obj", "1:no_such=1"]) == 1
+    assert not Path(r).exists()
 
 
 @needs_studio

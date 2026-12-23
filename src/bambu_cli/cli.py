@@ -4,132 +4,108 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
-import time
 from pathlib import Path
 
-from . import __version__, app, config, profiles, slicer
-from . import printer as prn
-from .printer import SPEED_LEVELS, Mqtt, PrinterConfig, PrinterError, describe
+from . import __version__, app, cli_printer, cli_project, gcode, profiles, slicer
+from .cli_util import confirm, done, ints, out, parse_numbered, parse_overrides, table
+from .mesh import MeshError
+from .printer import PrinterError
+from .project import ProjectError, is_project
 
-
-def out(data, as_json: bool):
-    if as_json:
-        print(json.dumps(data, indent=2, default=str))
-        return
-    if isinstance(data, dict):
-        width = max((len(k) for k in data), default=0)
-        for k, v in data.items():
-            if v is None or v == []:
-                continue
-            if isinstance(v, dict):
-                v = ", ".join(f"{a}: {b}" for a, b in v.items())
-            print(f"{k.replace('_', ' '):<{width}}  {v}")
-    elif isinstance(data, list):
-        for item in data:
-            print(item)
-    else:
-        print(data)
-
-
-def confirm(question: str, assume_yes: bool) -> None:
-    if assume_yes:
-        return
-    if not sys.stdin.isatty():
-        raise SystemExit(f"{question} — refusing without --yes (not an interactive terminal)")
-    if input(f"{question} [y/N] ").strip().lower() not in ("y", "yes"):
-        raise SystemExit("Cancelled.")
-
-
-def parse_overrides(pairs: list[str]) -> dict[str, str]:
-    result = {}
-    for pair in pairs or []:
-        if "=" not in pair:
-            raise SystemExit(f"--set needs key=value, got {pair!r}")
-        k, v = pair.split("=", 1)
-        result[k.strip()] = v.strip()
-    return result
+parse_objects = parse_numbered
 
 
 # ------------------------------------------------------------------ slicing commands
 
 
+def _profile_printer(text: str) -> str:
+    return profiles.pick("machine", text)
+
+
 def cmd_profiles(a):
-    hits = profiles.search(a.kind, *a.terms, instantiable_only=not a.all)
-    if a.printer:
-        machine = profiles.pick("machine", a.printer)
-        tag = slicer._printer_tag(machine)
-        if tag and a.kind != "machine":
-            hits = [p for p in hits if tag in p.name]
+    printer = _profile_printer(a.printer) if a.printer else None
+    hits = profiles.search(a.kind, *a.terms, instantiable_only=not a.all, printer=printer)
+    if printer and a.kind == "machine":
+        hits = [p for p in hits if p.name == printer]
     out([p.name for p in hits], a.json)
+
+
+def _current_presets(printer: str | None) -> dict[str, str]:
+    """Printer, process and filament that fit together: explicit printer, else the app's selection."""
+    sel = app.current_selection()
+    machine = _profile_printer(printer) if printer else sel.get("printer", "")
+    if machine not in profiles.index()["machine"]:
+        machine = slicer.DEFAULT_PRINTER
+    found = {"machine": machine}
+    for kind in ("process", "filament"):
+        name = sel.get(kind)
+        usable = name in profiles.index()[kind] and profiles.is_compatible(kind, name, machine)
+        found[kind] = name if name and usable else profiles.default_for(kind, machine)
+    return found
 
 
 def cmd_settings(a):
     kind = a.kind
+    machine = _profile_printer(a.printer) if a.printer else None
     name = (
-        profiles.pick(kind, a.profile)
+        profiles.pick(kind, a.profile, printer=machine if kind != "machine" else None)
         if a.profile
-        else {
-            "machine": slicer.DEFAULT_PRINTER,
-            "process": profiles.pick("process", slicer.DEFAULT_PROCESS, must_contain="@BBL A1M"),
-            "filament": profiles.pick("filament", slicer.DEFAULT_FILAMENT, must_contain="@BBL A1M"),
-        }[kind]
+        else _current_presets(a.printer)[kind]
     )
-    data = profiles.resolve(kind, name)
+    data = profiles.all_settings(kind, name)
     terms = [t.lower() for t in a.terms]
     rows = {
         k: v
         for k, v in sorted(data.items())
-        if (not terms or any(t in k.lower() for t in terms)) and not k.endswith("gcode")
+        if (any(t in k.lower() for t in terms) if terms else not k.endswith("gcode"))
     }
     if not a.json:
         print(f"# {kind}: {name}")
     out(rows, a.json)
 
 
-def _is_project(path: str) -> bool:
-    p = path.lower()
-    return p.endswith(".3mf") and not p.endswith(".gcode.3mf")
-
-
-def parse_objects(specs: list[str] | None) -> dict[int, dict[str, str]]:
-    """--obj "2:filament=2;sparse_infill_density=100%" → {2: {...}} (1-based model number)."""
-    result: dict[int, dict[str, str]] = {}
-    for spec in specs or []:
-        num, sep, rest = spec.partition(":")
-        if not sep or not num.strip().isdigit():
-            raise SystemExit(f"--obj needs N:key=value[;key=value], got {spec!r}")
-        opts = result.setdefault(int(num), {})
-        for pair in filter(None, (p.strip() for p in rest.split(";"))):
-            if "=" not in pair:
-                raise SystemExit(f"--obj {spec!r}: expected key=value, got {pair!r}")
-            k, v = pair.split("=", 1)
-            opts[k.strip()] = v.strip()
-    return result
-
-
 def load_layout(path: str) -> tuple[list[str], dict[int, dict[str, str]], list[str], list[str]]:
     """Read a layout JSON (see README) → models, per-object options, filaments, colours."""
     try:
-        data = json.loads(Path(path).read_text())
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         raise SystemExit(f"error: can't read layout {path}: {e}") from e
     base = Path(path).resolve().parent
     models, objects = [], {}
-    for item in data.get("objects", []):
-        model = Path(item["model"])
+    if not isinstance(data, dict):
+        raise SystemExit(f'error: layout {path} must be a JSON object with an "objects" list')
+    for i, item in enumerate(data.get("objects", []), start=1):
+        if not isinstance(item, dict) or not item.get("model"):
+            raise SystemExit(f'error: layout {path}: object {i} has no "model"')
+        unknown = set(item) - slicer.OBJECT_KEYS - {"model", "copies", "settings"}
+        if unknown:
+            raise SystemExit(f"error: layout {path}: object {i}: unknown key {sorted(unknown)[0]!r} "
+                             "(print settings go inside \"settings\")")  # fmt: skip
+        model = Path(item["model"]).expanduser()
         model = model if model.is_absolute() else base / model
         opts = {k: str(v) for k, v in item.items() if k in slicer.OBJECT_KEYS}
         opts.update({k: str(v) for k, v in item.get("settings", {}).items()})
-        for _ in range(int(item.get("copies", 1))):
+        copies = item.get("copies", 1)
+        if not isinstance(copies, int) or copies < 1:
+            raise SystemExit(f"error: layout {path}: object {i}: copies must be a whole number above 0")
+        for _ in range(copies):
             models.append(str(model))
             if opts:
                 objects[len(models)] = dict(opts)
-    filaments = [f["preset"] if isinstance(f, dict) else f for f in data.get("filaments", [])]
-    colours = [f.get("color", "") for f in data.get("filaments", []) if isinstance(f, dict)]
+    listed = data.get("filaments", [])
+    if any(isinstance(f, dict) and not f.get("preset") for f in listed):
+        raise SystemExit(f'error: layout {path}: every filament needs a "preset"')
+    filaments = [f["preset"] if isinstance(f, dict) else str(f) for f in listed]
+    # One entry per filament, so a missing colour doesn't shift the others.
+    colours = [f.get("color") or "" if isinstance(f, dict) else "" for f in listed]
+    while colours and not colours[-1]:
+        colours.pop()
     if not models:
         raise SystemExit(f"error: layout {path} has no objects")
-    return models, objects, filaments, [c for c in colours if c]
+    return models, objects, filaments, colours
 
 
 def build_job(a, *, do_slice: bool = True) -> slicer.SliceJob:
@@ -146,23 +122,37 @@ def build_job(a, *, do_slice: bool = True) -> slicer.SliceJob:
     if not models:
         raise SystemExit("error: give model files or --layout")
 
-    explicit = any(v for v in (a.printer, a.process, filaments, a.set, objects)) or a.plate_type is not None
-    project_input = len(models) == 1 and _is_project(models[0])
-    use_project = a.project_settings or (project_input and not explicit and not a.app_settings)
+    project_input = len(models) == 1 and is_project(Path(models[0]))
+    if a.project_settings and not project_input:
+        raise SystemExit("error: --project-settings needs one .3mf project saved by Bambu Studio")
+    use_project = project_input and not a.app_settings
+    printer, process = a.printer, a.process
+    if not use_project:  # fill in what wasn't given from the app, as far as it fits the printer
+        sel = {} if a.no_app_defaults else app.current_selection()
+        printer = printer or sel.get("printer") or slicer.DEFAULT_PRINTER
+        machine = profiles.pick("machine", printer)
 
-    sel = app.current_selection() if not a.no_app_defaults else {}
+        def from_app(kind: str) -> str | None:
+            name = sel.get(kind)
+            known = name in profiles.index()[kind] and profiles.is_compatible(kind, name, machine)
+            return name if name and known else None
+
+        process = process or from_app("process")
+        filaments = filaments or [f for f in [from_app("filament")] if f]
     job = slicer.SliceJob(
         models=[Path(m) for m in models],
         out_dir=Path(a.out),
         name=a.name,
-        printer=a.printer or sel.get("printer") or slicer.DEFAULT_PRINTER,
-        process=a.process or sel.get("process") or slicer.DEFAULT_PROCESS,
-        filaments=filaments or [sel.get("filament") or slicer.DEFAULT_FILAMENT],
+        printer=printer,
+        process=process,
+        filaments=filaments,
         colours=colours,
-        plate_type=a.plate_type or slicer.DEFAULT_PLATE,
+        plate_type=a.plate_type,
         use_project_settings=use_project,
-        orient=not a.no_orient and not use_project,  # keep the layout the user made in the app
-        arrange=not a.no_arrange and not use_project,
+        # A saved project keeps the layout the user made in the app unless asked otherwise.
+        orient=a.orient or not (a.no_orient or use_project),
+        arrange=a.arrange or not (a.no_arrange or use_project),
+        allow_rotations=a.allow_rotations,
         scale=a.scale,
         rotate_x=a.rotate_x,
         rotate_y=a.rotate_y,
@@ -172,31 +162,39 @@ def build_job(a, *, do_slice: bool = True) -> slicer.SliceJob:
         overrides=parse_overrides(a.set),
         objects=objects,
         merge=a.merge,
-        skip=[int(s) for s in a.skip.split(",")] if getattr(a, "skip", None) else [],
+        skip=ints(a.skip, "--skip") if getattr(a, "skip", None) else [],
+        plate=getattr(a, "plate", None) if do_slice else None,
         slice=do_slice,
     )
+    if use_project and a.merge:
+        raise SystemExit("error: --merge works on model files, not on a saved project")
     a.models = models  # cmd_print reads this back
-    if project_input and not do_slice and not a.name:
+    if use_project and not do_slice and not a.name:
         job.name = Path(models[0]).name[:-4] + "-cli"  # never overwrite the user's project
     return job
 
 
 def cmd_model_info(a):
     rows = {}
+    machine = _current_presets(a.printer)["machine"]
+    bed = profiles.bed_size(machine)
     for f in a.files:
         info = slicer.model_info(Path(f))
+        size = [float(info.get(k, 0)) for k in ("size_x", "size_y", "size_z")]
+        w, d = sorted(size[:2])  # it may be turned by 90°
+        info["fits"] = w <= min(bed[:2]) and d <= max(bed[:2]) and size[2] <= bed[2]
+        info["printer"] = machine
         rows[f] = info
     if a.json:
         out(rows if len(rows) > 1 else next(iter(rows.values())), True)
         return
     for f, info in rows.items():
         size = f"{info.get('size_x')} × {info.get('size_y')} × {info.get('size_z')} mm"
-        fits = all(float(info.get(k, 0)) <= 180 for k in ("size_x", "size_y", "size_z"))
         print(f"# {f}")
         out(
             {
                 "size": size,
-                "fits_a1_mini": "yes" if fits else "NO (180×180×180 mm bed)",
+                "fits": f"{'yes' if info['fits'] else 'NO'} ({machine}, {bed[0]:.0f}×{bed[1]:.0f}×{bed[2]:.0f} mm)",
                 "volume_cm3": round(float(info.get("volume", 0)) / 1000, 2),
                 "triangles": info.get("number_of_facets"),
                 "parts": info.get("number_of_parts"),
@@ -213,27 +211,23 @@ def cmd_export_stl(a):
     out([str(f) for f in files], a.json)
 
 
-def cmd_project_set(a):
-    src = Path(a.project)
-    dest = Path(a.output) if a.output else src
-    if not a.set and not a.obj:
-        raise SystemExit("error: give --set and/or --obj")
-    result = slicer.edit_project(src, dest, settings=parse_overrides(a.set), objects=parse_objects(a.obj))
-    out(result, a.json)
-    if a.open:
-        app.open_in_app(dest)
-
-
-def cmd_slice(a):
+def run_slice(a) -> slicer.SliceResult:
     job = build_job(a)
     if not a.json:
         src = "project settings" if job.use_project_settings else "CLI/app settings"
         print(f"Slicing {', '.join(m.name for m in job.models)} ({src}) …", file=sys.stderr)
-    res = slicer.slice_models(job)
-    out(res.summary(), a.json)
-    if getattr(a, "open", False):
+    return slicer.slice_models(job)
+
+
+def report(res: slicer.SliceResult, as_json: bool) -> None:
+    out(res.summary(), as_json)
+
+
+def cmd_slice(a):
+    res = run_slice(a)
+    report(res, a.json)
+    if a.open:
         app.open_in_app(res.output)
-    return res
 
 
 def cmd_project(a):
@@ -254,7 +248,7 @@ def cmd_open(a):
     if not path.exists():
         raise SystemExit(f"error: file not found: {path}")
     app.open_in_app(path)
-    print(f"Opened {path.name} in Bambu Studio")
+    done(f"Opened {path.name} in Bambu Studio", a.json)
 
 
 def cmd_app(a):
@@ -304,13 +298,13 @@ def cmd_preset_save(a):
 
 def cmd_preset_show(a):
     kind = a.kind
-    data = profiles.resolve(kind, profiles.pick(kind, a.name))
+    data = profiles.all_settings(kind, profiles.pick(kind, a.name))
     terms = [t.lower() for t in a.terms]
     out(
         {
             k: v
             for k, v in sorted(data.items())
-            if (not terms or any(t in k.lower() for t in terms)) and not k.endswith("gcode")
+            if (any(t in k.lower() for t in terms) if terms else not k.endswith("gcode"))
         },
         a.json,
     )
@@ -319,178 +313,72 @@ def cmd_preset_show(a):
 def cmd_preset_delete(a):
     confirm(f"Delete user {a.kind} preset {a.name!r}? (also removes it from Bambu Studio)", a.yes)
     app.delete_preset(a.kind, a.name)
-    print(f"Deleted {a.name}")
+    done(f"Deleted {a.name}", a.json)
 
 
 def cmd_info(a):
     path = Path(a.file)
-    if not path.exists():
-        raise SystemExit(f"error: file not found: {path}")
-    info = slicer.read_3mf_info(path, a.plate)
-    if not info.get("plates"):
-        raise SystemExit(f"error: {path} is not a sliced .gcode.3mf file")
+    if is_project(path):
+        raise SystemExit(f"error: {path} isn't sliced yet; see `bambu project-info {path}` or run `bambu slice`")
+    info = gcode.info(path, a.plate)
+    for key, name in (("seconds", "print_time"), ("total_seconds", "total_time")):
+        if key in info:
+            info[name] = slicer.fmt_duration(info[key])
+    info.pop("total_seconds", None)
     if "seconds" in info:
-        info["print_time"] = slicer.fmt_duration(info.pop("seconds"))
-    info.pop("time_text", None)
-    out({"file": str(path), **info}, a.json)
+        info["print_seconds"] = round(info.pop("seconds"))
+    if stale := info.pop("stale_gcode"):
+        info["warning"] = STALE.format(what=", ".join(stale))
+    out({"file": str(path), "plate": a.plate, **info}, a.json)
+
+
+STALE = cli_printer.STALE
 
 
 def cmd_preview(a):
-    dest = Path(a.output or Path(a.file).with_suffix("").with_suffix(".png"))
-    p = slicer.extract_preview(Path(a.file), dest, a.plate)
+    source = Path(a.file)
+    dest = Path(a.output) if a.output else source.with_name(f"{slicer.output_stem(source)}.png")
+    p = slicer.extract_preview(source, dest, a.plate)
     if not p:
-        raise SystemExit("No preview image in that file (is it a sliced .gcode.3mf?)")
+        raise SystemExit(f"error: {source} has no preview image for plate {a.plate}")
     out(str(p), a.json)
 
 
-# ------------------------------------------------------------------ printer commands
-
-
-def _cfg(a) -> PrinterConfig:
-    return config.get(getattr(a, "printer_name", None))
-
-
-def cmd_printer_add(a):
-    cfg = PrinterConfig(ip=a.ip, serial=a.serial.upper(), access_code=a.code, name=a.name)
-    config.add(cfg, make_default=not a.no_default)
-    print(f"Saved printer {cfg.name!r} ({cfg.ip}). Test it with: bambu status")
-
-
-def cmd_printer_list(a):
-    data = config.all_printers()
-    rows = {
-        name: f"{p['ip']}  serial {p['serial']}" + ("  (default)" if name == data.get("default") else "")
-        for name, p in data["printers"].items()
-    }
-    out(rows or "No printers saved yet.", a.json)
-
-
-def cmd_printer_remove(a):
-    config.remove(a.name)
-    print(f"Removed {a.name!r}")
-
-
-def cmd_status(a):
-    cfg = _cfg(a)
-    with Mqtt(cfg) as m:
-        while True:
-            state = describe(m.refresh()) if not a.raw else m.refresh()
-            if a.watch and not a.json:
-                print("\033[2J\033[H", end="")
-                print(f"{cfg.name} @ {cfg.ip}   {time.strftime('%H:%M:%S')}   (Ctrl+C to stop)\n")
-            out(state, a.json)
-            if not a.watch:
-                break
-            time.sleep(a.interval)
-
-
-def _simple(action: str, confirm_msg: str | None = None):
-    def run(a):
-        if confirm_msg:
-            confirm(confirm_msg, a.yes)
-        with Mqtt(_cfg(a)) as m:
-            getattr(m, action)()
-        print(f"Sent: {action}")
-
-    return run
-
-
-def cmd_light(a):
-    with Mqtt(_cfg(a)) as m:
-        m.light(a.state == "on")
-    print(f"Light {a.state}")
-
-
-def cmd_speed(a):
-    with Mqtt(_cfg(a)) as m:
-        m.speed(a.level)
-    print(f"Speed set to {a.level}")
-
-
-def cmd_temp(a):
-    lines = []
-    if a.nozzle is not None:
-        lines.append(f"M104 S{a.nozzle}")
-    if a.bed is not None:
-        lines.append(f"M140 S{a.bed}")
-    if not lines:
-        raise SystemExit("Give --nozzle and/or --bed")
-    with Mqtt(_cfg(a)) as m:
-        m.gcode("\n".join(lines))
-    print("Sent: " + "; ".join(lines))
-
-
-def cmd_gcode(a):
-    confirm(f"Send raw G-code to the printer: {a.lines!r}?", a.yes)
-    with Mqtt(_cfg(a)) as m:
-        m.gcode(a.lines)
-    print("Sent.")
-
-
-def _progress(sent, total):
-    pct = sent * 100 // total if total else 100
-    print(f"\rUploading … {pct:3d}%", end="", file=sys.stderr, flush=True)
-    if sent >= total:
-        print(file=sys.stderr)
-
-
-def cmd_upload(a):
-    name = prn.upload(_cfg(a), Path(a.file), a.remote_name, progress=None if a.json else _progress)
-    out({"uploaded": name}, a.json)
-
-
-def cmd_files(a):
-    out(prn.list_files(_cfg(a), a.path), a.json)
-
-
-def cmd_delete(a):
-    confirm(f"Delete {a.remote_name!r} from the printer's storage?", a.yes)
-    prn.delete_file(_cfg(a), a.remote_name)
-    print(f"Deleted {a.remote_name}")
-
-
-def cmd_print(a):
-    cfg = _cfg(a)
+def cmd_layers(a):
     path = Path(a.file)
-    if not path.name.endswith(".gcode.3mf"):
-        # A raw model or project: slice it first with the same options as `bambu slice`.
-        a.models, a.name = [a.file], a.name
-        res = cmd_slice(a)
-        path = res.output
-    info = slicer.read_3mf_info(path, a.plate)
-    if info.get("printer_model") and "A1 mini" not in info["printer_model"] and not a.yes:
-        print(f"Warning: file was sliced for {info['printer_model']}", file=sys.stderr)
-    when = slicer.fmt_duration(info.get("seconds", 0)) if info.get("seconds") else "unknown time"
-    confirm(
-        f"Start printing {path.name} (plate {a.plate}, ~{when}, "
-        f"{info.get('filament_g', '?')} g) on {cfg.name}? Make sure the bed is clear.",
-        a.yes,
-    )
-    remote = prn.upload(cfg, path, progress=None if a.json else _progress)
-    with Mqtt(cfg) as m:
-        m.start_print(
-            remote,
-            plate=a.plate,
-            bed_leveling=not a.no_level,
-            timelapse=a.timelapse,
-            use_ams=a.ams,
-            flow_cali=not a.no_flow_cali,
+    if a.layer is not None or a.z is not None:
+        layer = gcode.pick_layer(path, a.plate, a.layer, a.z)
+        dest = Path(a.output or f"{slicer.output_stem(path)}-layer{layer.number}.png")
+        gcode.draw(layer, dest)
+        out(
+            {
+                "image": str(dest),
+                "layer": layer.number,
+                "z_mm": layer.z,
+                "layer_height_mm": layer.height,
+                "events": layer.events,
+                "line_length_mm": layer.features(),
+            },
+            a.json,
         )
-    out({"started": remote, "plate": a.plate, "estimated": when}, a.json)
+        return
+    rows = [
+        {
+            "layer": x.number,
+            "z_mm": x.z,
+            "height_mm": x.height,
+            "events": ", ".join(x.events) or None,
+            "features": x.features() if a.json else ", ".join(x.features()),
+        }
+        for x in gcode.layers(path, a.plate)
+    ]
+    table(rows, a.json)
 
 
-def cmd_snapshot(a):
-    dest = Path(a.output or f"snapshot-{time.strftime('%Y%m%d-%H%M%S')}.jpg")
-    out(str(prn.snapshot(_cfg(a), dest)), a.json)
-
-
-def cmd_raw(a):
-    payload = json.loads(a.payload)
-    section, body = next(iter(payload.items()))
-    confirm(f"Send raw MQTT command {payload}?", a.yes)
-    with Mqtt(_cfg(a)) as m:
-        m.send(section, body.pop("command"), **body)
-    print("Sent.")
+def cmd_export_gcode(a):
+    path = Path(a.file)
+    dest = Path(a.output) if a.output else path.with_name(f"{slicer.output_stem(path)}-plate{a.plate}.gcode")
+    out(str(gcode.export(path, dest, a.plate)), a.json)
 
 
 # ------------------------------------------------------------------ parser
@@ -518,19 +406,21 @@ def add_slice_options(p):
         "(centre on the bed, mm), mirror=x, or any print setting, e.g. sparse_infill_density=100%%",
     )
     p.add_argument("--layout", help="JSON file describing objects/plates/filaments (see README)")
-    p.add_argument("--rotate-x", type=float, help="rotate around X in degrees (STL/OBJ)")
-    p.add_argument("--rotate-y", type=float, help="rotate around Y in degrees (STL/OBJ)")
-    p.add_argument("--mirror", choices=["x", "y", "z", "xy", "xz", "yz"], help="mirror all models (STL/OBJ)")
+    p.add_argument("--rotate-x", type=float, help="rotate around X in degrees (STL/OBJ or a project)")
+    p.add_argument("--rotate-y", type=float, help="rotate around Y in degrees (STL/OBJ or a project)")
+    p.add_argument(
+        "--mirror", choices=["x", "y", "z", "xy", "xz", "yz"], help="mirror all models (STL/OBJ or a project)"
+    )
     p.add_argument("--merge", action="store_true", help="merge all models into one multi-part object")
     p.add_argument(
         "--plate-type",
         choices=list(slicer.PLATE_TYPES),
-        help="build plate (default: textured, as shipped with the A1 mini)",
+        help="build plate (default: textured, or the one saved in the project)",
     )
     p.add_argument(
         "--project-settings",
         action="store_true",
-        help="force using the settings saved in a .3mf (the default for .3mf projects)",
+        help="use the settings saved in a .3mf project (this is the default; other options are applied on top)",
     )
     p.add_argument(
         "--app-settings",
@@ -546,6 +436,9 @@ def add_slice_options(p):
     p.add_argument("--copies", type=int, default=1, help="number of copies")
     p.add_argument("--no-orient", action="store_true", help="keep the model's orientation")
     p.add_argument("--no-arrange", action="store_true", help="keep the model's position")
+    p.add_argument("--orient", action="store_true", help="auto-orient the objects of a .3mf project too")
+    p.add_argument("--arrange", action="store_true", help="auto-arrange the objects of a .3mf project too")
+    p.add_argument("--allow-rotations", action="store_true", help="let arrange turn objects to fit more on a plate")
     p.add_argument("--name", help="output file name (default: model name)")
     p.add_argument("-o", "--out", default=".", help="output folder (default: current)")
 
@@ -567,32 +460,22 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("settings", help="show resolved setting values (find keys for --set)")
     p.add_argument("kind", choices=profiles.KINDS)
     p.add_argument("terms", nargs="*", help="filter keys, e.g. infill")
-    p.add_argument("--profile", help="profile name (default: the A1 mini defaults)")
+    p.add_argument("--profile", help="profile name (default: what's selected in the app)")
+    p.add_argument("--printer", help="use this printer's defaults, e.g. 'P1S'")
     p.set_defaults(fn=cmd_settings)
 
     p = sub.add_parser("slice", help="slice STL/3MF/STEP/OBJ into a printable .gcode.3mf")
     p.add_argument("models", nargs="*")
     add_slice_options(p)
     p.add_argument("--skip", metavar="N,N", help="leave these objects out (when slicing a .3mf project)")
+    p.add_argument("--plate", type=int, help="slice only this plate (default: all)")
     p.add_argument("--open", action="store_true", help="open the result in Bambu Studio")
     p.set_defaults(fn=cmd_slice)
 
     p = sub.add_parser("model-info", help="size, volume, triangles, watertight check of models")
     p.add_argument("files", nargs="+")
+    p.add_argument("--printer", help="check the size against this printer (default: the app's)")
     p.set_defaults(fn=cmd_model_info)
-
-    p = sub.add_parser(
-        "project-set",
-        help="change settings of a saved .3mf project without re-arranging it",
-        description="Change global settings (--set) and/or per-object settings and filaments (--obj, objects "
-        "numbered 1, 2, 3 … in project order) of a saved project. Edits the file in place unless -o is given.",
-    )
-    p.add_argument("project")
-    p.add_argument("--set", action="append", metavar="KEY=VALUE", help="global setting, e.g. enable_support=1")
-    p.add_argument("--obj", action="append", metavar="N:KEY=VALUE[;…]", help="per-object: filament=2 or any setting")
-    p.add_argument("-o", "--output", help="write to this file instead of editing in place")
-    p.add_argument("--open", action="store_true", help="open the result in Bambu Studio")
-    p.set_defaults(fn=cmd_project_set)
 
     p = sub.add_parser("export-stl", help="export models or a project's objects as STL")
     p.add_argument("files", nargs="+")
@@ -648,88 +531,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plate", type=int, default=1)
     p.set_defaults(fn=cmd_preview)
 
-    pr = sub.add_parser("printer", help="manage saved printers").add_subparsers(
-        dest="sub", required=True, metavar="action"
-    )
-    p = pr.add_parser("add", help="save a printer (IP, serial, access code from its screen)")
-    p.add_argument("--ip", required=True)
-    p.add_argument("--serial", required=True)
-    p.add_argument("--code", required=True, help="8-digit LAN access code")
-    p.add_argument("--name", default="a1mini")
-    p.add_argument("--no-default", action="store_true")
-    p.set_defaults(fn=cmd_printer_add)
-    p = pr.add_parser("list", help="show saved printers")
-    p.set_defaults(fn=cmd_printer_list)
-    p = pr.add_parser("remove", help="forget a printer")
-    p.add_argument("name")
-    p.set_defaults(fn=cmd_printer_remove)
-
-    p = sub.add_parser("status", help="live printer status")
-    p.add_argument("-w", "--watch", action="store_true", help="keep refreshing")
-    p.add_argument("--interval", type=float, default=5)
-    p.add_argument("--raw", action="store_true", help="full raw report")
-    p.set_defaults(fn=cmd_status)
-
-    p = sub.add_parser("print", help="(slice if needed,) upload and start a print")
-    p.add_argument("file", help=".gcode.3mf, or a model to slice first")
-    add_slice_options(p)
-    p.add_argument("--plate", type=int, default=1)
-    p.add_argument("--no-level", action="store_true", help="skip auto bed leveling")
-    p.add_argument("--no-flow-cali", action="store_true", help="skip flow calibration")
-    p.add_argument("--timelapse", action="store_true")
-    p.add_argument("--ams", action="store_true", help="feed from the AMS lite")
-    p.add_argument("-y", "--yes", action="store_true", help="don't ask for confirmation")
-    p.set_defaults(fn=cmd_print)
-
-    for name, action, msg, helptext in (
-        ("pause", "pause", None, "pause the current print"),
-        ("resume", "resume", None, "resume a paused print"),
-        ("stop", "stop", "Stop (cancel) the current print? This cannot be undone.", "cancel the current print"),
-    ):
-        p = sub.add_parser(name, help=helptext)
-        p.add_argument("-y", "--yes", action="store_true")
-        p.set_defaults(fn=_simple(action, msg))
-
-    p = sub.add_parser("light", help="turn the printer light on/off")
-    p.add_argument("state", choices=["on", "off"])
-    p.set_defaults(fn=cmd_light)
-
-    p = sub.add_parser("speed", help="set print speed mode")
-    p.add_argument("level", choices=list(SPEED_LEVELS))
-    p.set_defaults(fn=cmd_speed)
-
-    p = sub.add_parser("temp", help="set nozzle/bed target temperature (°C, 0 = off)")
-    p.add_argument("--nozzle", type=int)
-    p.add_argument("--bed", type=int)
-    p.set_defaults(fn=cmd_temp)
-
-    p = sub.add_parser("gcode", help="send raw G-code lines (advanced)")
-    p.add_argument("lines")
-    p.add_argument("-y", "--yes", action="store_true")
-    p.set_defaults(fn=cmd_gcode)
-
-    p = sub.add_parser("upload", help="copy a file to the printer's storage")
+    p = sub.add_parser("layers", help="look inside a sliced file: list the layers, or draw one")
     p.add_argument("file")
-    p.add_argument("--remote-name")
-    p.set_defaults(fn=cmd_upload)
+    p.add_argument("--layer", type=int, metavar="N", help="draw this layer (1 = first)")
+    p.add_argument("--z", type=float, metavar="MM", help="draw the layer nearest to this height")
+    p.add_argument("-o", "--output", help="image to write (.png or .svg)")
+    p.add_argument("--plate", type=int, default=1)
+    p.set_defaults(fn=cmd_layers)
 
-    p = sub.add_parser("files", help="list files on the printer")
-    p.add_argument("path", nargs="?", default="/")
-    p.set_defaults(fn=cmd_files)
-
-    p = sub.add_parser("delete", help="delete a file from the printer")
-    p.add_argument("remote_name")
-    p.add_argument("-y", "--yes", action="store_true")
-    p.set_defaults(fn=cmd_delete)
-
-    p = sub.add_parser("snapshot", help="save a photo from the printer camera")
+    p = sub.add_parser("export-gcode", help="save the plain .gcode of a sliced plate")
+    p.add_argument("file")
     p.add_argument("-o", "--output")
-    p.set_defaults(fn=cmd_snapshot)
+    p.add_argument("--plate", type=int, default=1)
+    p.set_defaults(fn=cmd_export_gcode)
 
-    p = sub.add_parser("raw", help="send a raw MQTT JSON command (advanced)")
-    p.add_argument("payload", help='e.g. \'{"print": {"command": "pause"}}\'')
-    p.add_argument("-y", "--yes", action="store_true")
-    p.set_defaults(fn=cmd_raw)
+    cli_project.add_commands(sub, add_slice_options, build_job)
+    cli_printer.add_commands(sub, add_slice_options, run_slice, report)
     return ap
 
 
@@ -738,8 +555,23 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         a.fn(a)
-    except (profiles.ProfileError, slicer.SliceError, PrinterError) as e:
+    except (ProjectError, MeshError, profiles.ProfileError, PrinterError) as e:
         print(f"error: {e}", file=sys.stderr)
+        return 1
+    except subprocess.TimeoutExpired:
+        print("error: Bambu Studio's engine took too long (BAMBU_CLI_TIMEOUT sets the limit)", file=sys.stderr)
+        return 1
+    except ModuleNotFoundError as e:
+        if (e.name or "").startswith("bambu_cli"):
+            raise
+        print(f"error: this command needs the Python package {e.name!r}; reinstall bambu-cli to get it "
+              "(uv tool install --force …)", file=sys.stderr)  # fmt: skip
+        return 1
+    except BrokenPipeError:  # output piped into e.g. `head`
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
+    except OSError as e:
+        print(f"error: {e.strerror or e}{f': {e.filename}' if e.filename else ''}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

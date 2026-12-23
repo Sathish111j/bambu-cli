@@ -15,6 +15,7 @@ from pathlib import Path
 
 from . import profiles
 from .profiles import DATA_DIR, ProfileError
+from .project import coerce
 
 CONF = DATA_DIR / "BambuStudio.conf"
 
@@ -65,8 +66,10 @@ def _safe(name: str) -> str:
 
 def save_preset(kind: str, name: str, parent: str, overrides: dict[str, str]) -> Path:
     """Create/replace a user preset that inherits from `parent` with the given changes."""
+    if not _safe(name):
+        raise ProfileError("The preset needs a name")
     parent_name = profiles.pick(kind, parent)
-    base = profiles.resolve(kind, parent_name)
+    base = profiles.all_settings(kind, parent_name)
     for key in overrides:
         if key not in base:
             raise ProfileError(f"Unknown {kind} setting {key!r}. Use `bambu settings {kind}` to find keys.")
@@ -76,19 +79,15 @@ def save_preset(kind: str, name: str, parent: str, overrides: dict[str, str]) ->
     parent_prof = profiles.index()[kind][parent_name]
     if parent_prof.source == "user":
         # Flatten: inherit from the parent's own system base and carry its changes.
-        parent_raw = json.loads(parent_prof.path.read_text())
-        system_parent = parent_raw.get("inherits", parent_name)
+        parent_raw = json.loads(parent_prof.path.read_text(encoding="utf-8"))
+        # A preset made from scratch in the app inherits from nothing and holds every value itself.
+        system_parent = parent_raw.get("inherits") or ""
         changes = {k: v for k, v in parent_raw.items() if k not in _BOOKKEEPING}
     else:
         system_parent, changes = parent_name, {}
 
     for key, value in overrides.items():
-        cur = base[key]
-        changes[key] = (
-            ([v.strip() for v in value.split(",")] if "," in value else [value] * max(1, len(cur)))
-            if isinstance(cur, list)
-            else value
-        )
+        changes[key] = coerce(key, base[key], value)
 
     version = base.get("version") or _app_version()
     preset = {
@@ -106,7 +105,7 @@ def save_preset(kind: str, name: str, parent: str, overrides: dict[str, str]) ->
     folder = _user_dir(kind)
     path = folder / f"{_safe(name)}.json"
     path.write_text(json.dumps(preset, indent=4), encoding="utf-8")
-    base_id = profiles.resolve(kind, system_parent).get("setting_id", "")
+    base_id = profiles.resolve(kind, system_parent).get("setting_id", "") if system_parent else ""
     (folder / f"{_safe(name)}.info").write_text(
         f"sync_info = \nuser_id = \nsetting_id = \nbase_id = {base_id}\nupdated_time = {int(time.time())}\n",
         encoding="utf-8",
@@ -141,7 +140,7 @@ def user_presets(kind: str) -> list[dict]:
     for p in sorted(profiles.index()[kind].values(), key=lambda p: p.name):
         if p.source != "user":
             continue
-        raw = json.loads(p.path.read_text())
+        raw = json.loads(p.path.read_text(encoding="utf-8"))
         rows.append(
             {
                 "name": p.name,

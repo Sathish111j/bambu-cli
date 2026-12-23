@@ -1,4 +1,4 @@
-"""Tiny STL/OBJ helpers: read, measure, mirror/rotate, write binary STL.
+"""Tiny STL/OBJ/STEP helpers: read, measure, mirror/rotate, write binary STL.
 
 Used to place objects precisely (Bambu's assemble list positions a mesh by offsetting
 its own coordinates, without re-centering or dropping it onto the bed) and to mirror or
@@ -7,38 +7,116 @@ rotate models before slicing.
 
 from __future__ import annotations
 
+import json
 import math
 import struct
+import tempfile
 from pathlib import Path
 
 Vec = tuple[float, float, float]
 Tri = tuple[Vec, Vec, Vec]
 
-MESH_SUFFIXES = (".stl", ".obj")
+STEP_SUFFIXES = (".step", ".stp")
+MESH_SUFFIXES = (".stl", ".obj", *STEP_SUFFIXES)
 
 
 class MeshError(Exception):
-    pass
+    """A model that can't be read or edited."""
 
 
 def is_mesh(path: Path) -> bool:
     return path.suffix.lower() in MESH_SUFFIXES
 
 
+def is_step(path: Path) -> bool:
+    return path.suffix.lower() in STEP_SUFFIXES
+
+
 def read(path: Path) -> list[Tri]:
+    if not path.is_file():
+        raise MeshError(f"Model not found: {path}")
     suffix = path.suffix.lower()
+    if is_step(path):
+        return _read_step(path)
     if suffix == ".stl":
         return _read_stl(path)
     if suffix == ".obj":
         return _read_obj(path)
-    raise MeshError(f"{path.name}: only STL and OBJ can be mirrored, rotated on X/Y or placed exactly")
+    raise MeshError(f"{path.name}: this needs an STL, OBJ or STEP file")
+
+
+def _read_step(path: Path) -> list[Tri]:
+    """Mesh a STEP file, at most 0.01 mm off the true surface (finer than a printer can show)."""
+    import cascadio
+
+    with tempfile.TemporaryDirectory(prefix="bambu-step-") as tmp:
+        glb = Path(tmp) / "model.glb"
+        try:
+            failed = cascadio.step_to_glb(str(path), str(glb), 0.01, 0.5)
+        except (RuntimeError, ValueError) as e:
+            raise MeshError(f"{path.name}: can't read this STEP file ({e})") from e
+        if failed or not glb.exists():
+            raise MeshError(f"{path.name}: can't read this STEP file")
+        return _read_glb(glb.read_bytes(), path.name)
+
+
+def _read_glb(data: bytes, name: str) -> list[Tri]:
+    """Triangles of a binary glTF file, in mm (glTF uses metres)."""
+    size = struct.unpack_from("<I", data, 12)[0]
+    doc, body = json.loads(data[20 : 20 + size]), data[20 + size + 8 :]
+
+    def values(index: int, fmt: str, width: int) -> list[tuple]:
+        acc = doc["accessors"][index]
+        view = doc["bufferViews"][acc["bufferView"]]
+        start = view.get("byteOffset", 0) + acc.get("byteOffset", 0)
+        step = view.get("byteStride") or struct.calcsize(fmt) * width
+        return [struct.unpack_from(f"<{width}{fmt}", body, start + i * step) for i in range(acc["count"])]
+
+    def place(node: dict, p: Vec) -> Vec:
+        if m := node.get("matrix"):  # column-major
+            return tuple(m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r] for r in range(3))  # type: ignore[return-value]
+        s, t = node.get("scale", (1, 1, 1)), node.get("translation", (0, 0, 0))
+        qx, qy, qz, qw = node.get("rotation", (0, 0, 0, 1))
+        x, y, z = (a * b for a, b in zip(p, s, strict=True))
+        cx, cy, cz = qy * z - qz * y + qw * x, qz * x - qx * z + qw * y, qx * y - qy * x + qw * z
+        return (
+            x + 2 * (qy * cz - qz * cy) + t[0],
+            y + 2 * (qz * cx - qx * cz) + t[1],
+            z + 2 * (qx * cy - qy * cx) + t[2],
+        )
+
+    tris: list[Tri] = []
+
+    def walk(index: int, parents: tuple[dict, ...]) -> None:
+        node = doc["nodes"][index]
+        chain = (node, *parents)
+        if "mesh" in node:
+            for prim in doc["meshes"][node["mesh"]]["primitives"]:
+                pts = []
+                for p in values(prim["attributes"]["POSITION"], "f", 3):
+                    for n in chain:
+                        p = place(n, p)
+                    pts.append(tuple(round(v * 1000, 5) for v in p))
+                fmt = {5121: "B", 5123: "H", 5125: "I"}[doc["accessors"][prim["indices"]]["componentType"]]
+                ids = [i for (i,) in values(prim["indices"], fmt, 1)]
+                tris.extend((pts[a], pts[b], pts[c]) for a, b, c in zip(ids[::3], ids[1::3], ids[2::3], strict=True))
+        for child in node.get("children", []):
+            walk(child, chain)
+
+    for root in doc["scenes"][doc.get("scene", 0)].get("nodes", []):
+        walk(root, ())
+    if not tris:
+        raise MeshError(f"{name} holds no solid geometry")
+    return tris
 
 
 def _read_stl(path: Path) -> list[Tri]:
     data = path.read_bytes()
     if len(data) >= 84:
         count = struct.unpack_from("<I", data, 80)[0]
-        if 84 + count * 50 == len(data):  # binary STL
+        exact = 84 + count * 50 == len(data)
+        # Some programs append extra bytes; accept those unless the file reads as ASCII STL.
+        if exact or (count and 84 + count * 50 < len(data) and b"vertex" not in data[:1000]):
             tris = []
             for i in range(count):
                 vals = struct.unpack_from("<12f", data, 84 + i * 50)
@@ -62,11 +140,13 @@ def _read_obj(path: Path) -> list[Tri]:
         parts = line.split()
         if not parts:
             continue
-        if parts[0] == "v" and len(parts) >= 4:
+        if parts[0] == "v" and len(parts) >= 4:  # (colours may follow the coordinates)
             verts.append((float(parts[1]), float(parts[2]), float(parts[3])))
         elif parts[0] == "f" and len(parts) >= 4:
             idx = [int(p.split("/")[0]) for p in parts[1:]]
             idx = [i - 1 if i > 0 else len(verts) + i for i in idx]
+            if not all(0 <= i < len(verts) for i in idx):
+                raise MeshError(f"{path.name}: a face refers to a point that doesn't exist")
             for k in range(1, len(idx) - 1):  # fan-triangulate polygons
                 tris.append((verts[idx[0]], verts[idx[k]], verts[idx[k + 1]]))
     if not tris:

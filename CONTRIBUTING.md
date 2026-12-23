@@ -14,7 +14,7 @@ The slicing tests need Bambu Studio installed in `/Applications` (macOS); withou
 ```bash
 uv run ruff check src tests && uv run ruff format --check src tests
 uv run mypy src --ignore-missing-imports
-uv run pytest -q
+uv run pytest -q -n auto
 ```
 
 ## Reporting a slicing problem
@@ -23,5 +23,5 @@ command, the generated settings files and the engine log — attach those (they 
 beyond the model you sliced).
 
 ## Printer support
-Printer commands follow the community-documented LAN protocol and have not yet been verified on every
-model. If you test them, please open an issue saying which printer and firmware, and what worked.
+Printer commands follow Bambu Studio's source and the community-documented LAN protocol. They are tested
+against a simulated printer (`tests/fake_printer.py`) but have not yet been verified on real ones. If you test them, please open an issue saying which printer and firmware, and what worked.

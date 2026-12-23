@@ -26,14 +26,21 @@ bambu status --watch
 > **Not affiliated with Bambu Lab.** "Bambu Lab" and "Bambu Studio" are trademarks of their owner.
 > This tool calls the Bambu Studio application installed on your Mac; it does not include or modify it.
 
+> **Upgrading from 0.1.0 or 0.2.0?** Don't print files sliced with them: they lack the printer's own start G-code.
+> Run `bambu project-repair your-projects/*.3mf`, then slice again. Details in the [changelog](CHANGELOG.md).
+
 ## Features
 - **Slice** STL / 3MF / STEP / OBJ into printer-ready `.gcode.3mf` files with time, filament and a preview.
-- **Every setting** from the app's tabs (~480) via `--set key=value`; search 2,300+ presets.
+- **Every setting** from the app's tabs (600+) via `--set key=value`; search 2,300+ presets.
 - **Per-object control**: a filament/colour per object, per-object settings, exact placement, mirror,
   X/Y/Z rotation, multiple plates, merge, skip — or a whole job in one JSON layout file.
+- **Prepare-tab tools without the app**: modifiers, negative parts, support blockers, height ranges, variable layer
+  height, pauses and colour changes, painting, cut, boolean, text, split, simplify.
+- **Calibration prints** and a **layer view** (list layers or draw one as an image).
 - **Works with the desktop app**: open results in Bambu Studio, use and create presets that appear in its
   dropdowns, and slice projects you edited there.
-- **Printer control over LAN**: status, print, pause/resume/stop, light, speed, temperatures, files, camera.
+- **Printer control over LAN**: find printers, status, print, pause/resume/stop, skip objects, AMS, temperatures, fans,
+  axes, calibration, options, files, camera.
 - **AI-agent friendly**: `--json` output, clear error messages, JSON layout files, and confirmation before
   anything touches the printer.
 
@@ -52,8 +59,8 @@ AI tool in a folder with your models, and talk to it:
 | "Print it" | `bambu print part.gcode.3mf` — asks you to confirm first |
 
 The loop that works best: **the agent prepares → you look in Bambu Studio and adjust → you save → the agent
-slices and prints**. Painting supports or seams, cutting and text stay in the app; the agent picks up your saved
-project with those edits intact.
+slices and prints**. Freehand painting is easier in the app; the agent picks up your saved project with those edits
+intact.
 
 **For agents:** read [AGENTS.md](AGENTS.md) — it lists the commands, the `--json` output, the layout-file format and
 the safety rules (never start a print or send G-code without the user's explicit OK).
@@ -89,7 +96,7 @@ Bambu Studio has no remote-control API, so they share **files**:
 | **User presets** | `bambu preset save` → appears in the app's dropdowns (restart the app if it's open) | Presets you save in the app are usable by name: `--process "My preset"` |
 | **Current selection** | — | With no options, the CLI uses the printer / filament / quality selected in the app |
 
-Settings priority: explicit options → settings saved in a `.3mf` project → app's current selection → A1 mini defaults.
+Settings priority: explicit options (`--set`, `--filament` …) → settings saved in a `.3mf` project → app's current selection → A1 mini defaults.
 
 Typical flow: CLI builds the project → you check and tweak it in Bambu Studio → save → `bambu print project.3mf`
 (or press **Print** in the app — both work).
@@ -107,12 +114,14 @@ Typical flow: CLI builds the project → you check and tweak it in Bambu Studio 
 | `bambu profiles machine\|process\|filament [words] [--printer "A1 mini"]` | Search the 2,300+ presets |
 | `bambu settings process [words]` | Show setting names + values (to use with `--set`) |
 | `bambu preset list / show / save / delete` | User presets shared with the app |
-| `bambu project-set PROJECT.3mf --set … --obj …` | Change global or per-object settings of a saved project **without re-arranging it** (e.g. turn supports on after arranging) |
+| `bambu layers FILE.gcode.3mf [--layer N \| --z MM] [-o l.png]` | List layers with their features and events, or draw one |
+| `bambu export-gcode FILE.gcode.3mf` | Save the plain `.gcode` |
 | `bambu app` | App's current selection, whether it's running, preset counts |
 
 Slice/project options: `--printer`, `--process`, `--filament`, `--plate-type textured|smooth|cool|engineering|supertack`,
-`--set KEY=VALUE` (repeatable), `--copies N`, `--scale F`, `--rotate DEG`, `--no-orient`, `--no-arrange`,
-`--name`, `-o DIR`, `--open`, `--project-settings`, `--app-settings`, `--no-app-defaults`. Add `--json` before the command for machine-readable output.
+`--set KEY=VALUE` (repeatable; `KEY=@file` reads a file), `--plate N` (slice one plate), `--arrange`, `--orient`,
+`--allow-rotations`, `--copies N`, `--scale F`, `--rotate DEG`, `--no-orient`, `--no-arrange`,
+`--name`, `-o DIR`, `--open`, `--app-settings`, `--no-app-defaults`. Add `--json` before the command for machine-readable output.
 
 ### Per-object control, colours, plates
 Objects are numbered in the order you give the models (1, 2, 3 …).
@@ -126,17 +135,14 @@ Objects are numbered in the order you give the models (1, 2, 3 …).
 | **Multiple plates** | `--obj 3:plate=2 --obj 4:plate=2` (plates with no x/y are auto-arranged) |
 | **Merge** models into one multi-part object | `--merge` |
 | **Skip objects** when slicing a project | `bambu slice project.3mf --skip 2,3` |
-| **Model info** (size, fits the A1 mini?, volume, triangles, watertight) | `bambu model-info part.stl` |
+| **Model info** (size, fits the printer?, volume, triangles, watertight) | `bambu model-info part.stl` |
 | **Export STL** | `bambu export-stl project.3mf -o out` (merged) or `--separate` (one per object) |
 
 Per-object **filaments and settings keep auto-orient and auto-arrange** — use them on hundreds of parts and Bambu still
 packs them over as many plates as needed (the tool arranges, writes the per-object options into the project, and with
 several colours arranges once more so the prime tower gets room). Exact **x/y and plate** numbers switch to fixed
-placement instead: on one plate give x/y for **every** object or for **none**. Mirror, X/Y rotation and per-object
-options need STL/OBJ models.
-
-**Change a saved project** (keeps the layout): `bambu project-set car.3mf --set enable_support=1 --obj "3:filament=2;wall_loops=4"`
-— edits in place, or `-o new.3mf`. Objects are numbered in project order.
+placement instead: on one plate give x/y for **every** object or for **none**. Exact placement and mirroring single
+objects need STL, OBJ or STEP models.
 With 2+ filaments the prime tower is placed automatically in a free corner (override with `--set wipe_tower_x=… --set wipe_tower_y=…`).
 
 **Layout file** — describe a whole job in JSON (`bambu slice --layout job.json` or `bambu project --layout job.json --open`):
@@ -153,19 +159,66 @@ With 2+ filaments the prime tower is placed automatically in a free corner (over
 ```
 See `examples/layout-example.json`. Model paths are relative to the layout file.
 
+### Editing a saved project
+These change the project in place (or write `-o new.3mf`) and keep the layout. Objects are numbered as
+`bambu project-info` shows them. Positions for parts and painting are mm from the object's left-front-bottom corner.
+
+| In the app | Command |
+|---|---|
+| Object list, plates, settings | `bambu project-info car.3mf` |
+| Global setting | `bambu project-set car.3mf --set enable_support=1` |
+| Move, rotate, scale, mirror, rename, don't print | `--obj "3:x=40;y=60;rotate_z=45;scale=1.2;mirror=x;name=wheel;printable=0"` |
+| Object settings and filament (`KEY=` resets) | `--obj "3:filament=2;wall_loops=4;brim_type="` |
+| Plate name, bed, print order | `--plate-set "2:name=Wheels;print_sequence=object;bed_type=smooth"` |
+| Clone, delete, plates | `--clone 3:4`, `--delete 5,6`, `--add-plate`, `--delete-plate 4` |
+| Modifier, negative part, support blocker/enforcer | `bambu part-add car.3mf --obj 1 --type modifier --box 20x20x5 --at 10,10,2 --set sparse_infill_density=100%` |
+| Remove a part | `bambu part-remove car.3mf --obj 1 --part 2` |
+| Height range modifier | `bambu height-range car.3mf --obj 1 --from 5 --to 10 --set wall_loops=5` |
+| Variable layer height | `bambu layer-height car.3mf --obj 1 0-5=0.2 5-12=0.08` |
+| Pause, filament change, G-code at a height | `bambu layer-event car.3mf --pause-at 8 --filament-at 12:2` |
+| Paint supports, seams, fuzzy skin, colour | `bambu paint car.3mf support --obj 1 --facing down --z 5-20`, `bambu paint car.3mf color --obj 1 --filament 2 --z 10-12` |
+| Fix projects from bambu-cli ≤ 0.2.0 | `bambu project-repair *.3mf` |
+
+### Editing models
+| In the app | Command |
+|---|---|
+| Cut, with alignment pegs | `bambu cut part.stl --at 20 --peg 10,10 --peg 40,10` |
+| Mesh boolean | `bambu boolean difference body.stl hole.stl -o out.stl` |
+| Text, emboss, engrave | `bambu text "Hello" --on part.stl --face front --size 8 --engrave` |
+| Split to objects | `bambu split parts.stl -o out` |
+| Simplify | `bambu simplify scan.stl --tolerance 0.05` |
+| Add primitive | `bambu shape cylinder 10x20` |
+
+### Calibration prints
+`bambu calibrate temp|flow|pa|speed|vfa [--from A --to B --step S] [--slice]` builds the app's calibration models and
+prints a table saying which height or tile has which value. The speed and VFA towers have a seam (the app prints them
+in spiral mode). Save the result with `bambu preset save filament …`.
+
 Troubleshooting: `BAMBU_CLI_DEBUG=1` keeps the engine's inputs, command and log; `BAMBU_CLI_TIMEOUT` (default 900 s) stops a stuck run.
 
-### Printer (LAN mode — based on the community-documented protocol, **not yet verified on hardware**)
+### Printer (LAN mode, **not yet verified on a real printer**)
+Commands follow Bambu Studio's source code and are tested against a simulated printer only. If one fails on yours,
+please open an issue.
+
 | Command | What it does |
 |---|---|
+| `bambu printer discover` | Find printers on your network (IP, serial, model) |
 | `bambu printer add --ip IP --serial SN --code CODE` | Save the printer (details on its screen; stored in `~/.config/bambu-cli/printers.json`, mode 600) |
+| `bambu printer list` / `default NAME` / `remove NAME` | Manage saved printers; `bambu -p NAME …` uses another one |
 | `bambu status [--watch] [--raw]` | State, progress, layer, time left, temperatures, fan, errors |
-| `bambu print FILE [--plate N] [--no-level] [--timelapse] [--ams] [-y]` | Slice if needed → upload → start. Asks for confirmation |
+| `bambu print FILE [--plate N] [--ams \| --ams-map 1,3] [--timelapse] [--no-level]` | Slice if needed → check → upload → start. Asks for confirmation |
+| `bambu print-stored NAME` | Start a file that's already on the printer |
 | `bambu pause` / `resume` / `stop` | Control the running print (`stop` asks first) |
+| `bambu skip 2,3 --file part.gcode.3mf` | Stop printing some objects, continue the rest |
+| `bambu ams list` / `load N` / `unload` / `set N "PLA Basic" --color "#FF0000"` / `read N` | AMS trays and spools (1–4 = AMS 1, 5–8 = AMS 2 …) |
+| `bambu temp --nozzle C --bed C`, `bambu fan part\|aux\|chamber PCT` | Temperatures (0 = off) and fans |
+| `bambu home`, `bambu jog --z 10`, `bambu extrude 20` | Move the axes, push filament (ask first; refused while printing) |
 | `bambu light on\|off`, `bambu speed silent\|standard\|sport\|ludicrous` | |
-| `bambu temp --nozzle C --bed C` | Set target temperatures (0 = off) |
-| `bambu upload FILE`, `bambu files`, `bambu delete NAME` | Printer storage over FTPS |
-| `bambu snapshot [-o photo.jpg]` | Camera photo |
+| `bambu calibrate-printer [bed-leveling vibration …]` | The printer's own calibration |
+| `bambu option NAME on\|off` | Sound, auto-recovery, spaghetti detection, auto-refill, … (`--help` lists them) |
+| `bambu clear-error`, `bambu firmware` | Dismiss an error; firmware versions |
+| `bambu upload FILE`, `files`, `download NAME`, `delete NAME` | Printer storage |
+| `bambu snapshot [-o photo.jpg]` | Camera photo (A1 and P1 series) |
 | `bambu gcode "G28"`, `bambu raw '{"print":{"command":"pause"}}'` | Advanced (ask first) |
 
 Printer setup: on the printer enable **LAN Only Mode** and **Developer Mode** (required since 2025 for third-party
@@ -202,9 +255,12 @@ Every option on the app's settings tabs is a named setting; `bambu settings proc
 | Filament → Flow ratio | `filament_flow_ratio` | 0.98 |
 | Filament → Max volumetric speed | `filament_max_volumetric_speed` | 21 |
 
-**App-only (no CLI):** support/seam/colour painting, cut, text/emboss, mesh boolean, modifier meshes,
-height-range modifiers (Bambu's engine crashes on them), the layer-by-layer preview, calibration wizards,
-firmware updates. Do these in the app, save the project, and the CLI will slice/print it with those edits intact.
+### What still needs the app
+- Freehand brush painting, and painting by picking single faces (`bambu paint` selects by direction, height or box).
+- Cut connectors other than plain pegs (dowels, snaps, dovetails); SVG import; text along curved surfaces.
+- The retraction calibration tower, and the automatic calibrations that measure with a lidar or camera.
+- The live 3D view and live video, firmware updates, and anything through Bambu's cloud: account, remote printing,
+  MakerWorld, print history.
 
 ## Troubleshooting
 | Problem | Fix |
@@ -214,12 +270,13 @@ firmware updates. Do these in the app, save the project, and the CLI will slice/
 | `Found G-code outside of the printable area` with several colours | Move the prime tower: `--set wipe_tower_x=120 --set wipe_tower_y=20` |
 | New preset doesn't show in the app | Restart Bambu Studio (it reads presets at start-up) |
 | Files open in a new Bambu Studio window | Turn on **Preferences → General → Single instance** in Bambu Studio |
+| `… lacked the printer's own start/end G-code` | The project is from bambu-cli ≤ 0.2.0: `bambu project-repair FILE.3mf` |
 | Printer commands time out | Check the IP, LAN Only + Developer Mode, same network, and the 8-digit access code |
 
 ## Development
 ```bash
 uv venv && uv pip install -e ".[dev]"
-uv run pytest -q            # slicing tests run when Bambu Studio is installed, otherwise they skip
+uv run pytest -q -n auto    # slicing tests run when Bambu Studio is installed, otherwise they skip
 uv run ruff check src tests && uv run mypy src --ignore-missing-imports
 ```
 See [CONTRIBUTING.md](CONTRIBUTING.md) and the [changelog](CHANGELOG.md).
@@ -239,3 +296,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and the [changelog](CHANGELOG.md).
 - Bambu's default prime-tower spot (back-left) runs off the A1 mini bed → moved to a free corner per plate.
 - A killed engine run makes macOS show an invisible "reopen windows?" alert that hangs every later run →
   the tool turns off window restoration for Bambu Studio (`ApplePersistenceIgnoreState`).
+- Preset files are split into templates listed under `include`; the printer's start G-code lives there.
+- `--scale` scales around the model's middle without putting it back on the bed → done on the mesh instead.
+- STEP files are refused → meshed first (0.01 mm tolerance).
+- Height ranges crash the engine unless they name `layer_height` and `extruder` → always written.
+- A variable-layer-height profile is ignored unless it starts with the first layer's height → always does.
+- Empty plates make it refuse a project → left out.
+- `printer_model_id` stays empty in sliced files → filled in as the app does.
